@@ -48,6 +48,9 @@ class ExtensionManager:
                             os.path.join(root, 'data', 'extensions.json'))
         self._extensions: List[ExtensionInfo] = []
         self._enabled: Dict[str, bool] = {}
+        # name of the extension that answered the most recent try_handle,
+        # so a reply can say which brain produced it
+        self.last_handler: str = ''
         self._load_config()
         self.discover()
 
@@ -155,6 +158,7 @@ class ExtensionManager:
         Returns the first reply, or '' when no extension wants it.
         """
         text = (text or '').strip()
+        self.last_handler = ''
         if not text or text.startswith('/'):
             return ''
         for ext in self._extensions:
@@ -173,6 +177,7 @@ class ExtensionManager:
                 traceback.print_exc()
                 continue
             if reply and str(reply).strip():
+                self.last_handler = ext.name
                 return str(reply).strip()
         return ''
 

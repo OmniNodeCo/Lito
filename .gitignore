@@ -18,6 +18,9 @@ data/cache/
 # Learned dictionary (words the AI looks up online at runtime)
 data/learned_dictionary.json
 
+# Things the user asked Lito to remember - personal, never committed
+data/memories.json
+
 # Build artifacts
 build/
 dist/

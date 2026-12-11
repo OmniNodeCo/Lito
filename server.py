@@ -45,16 +45,34 @@ from urllib.parse import urlparse, parse_qs
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
-from src.brain import AIBrain
-from src.extensions import ExtensionManager
-from src.model_manager import ModelManager, format_size, MODEL_FILENAME
-from src.version import APP_NAME, __version__, format_version
+try:
+    from src.brain import AIBrain
+    from src.extensions import ExtensionManager
+    from src.model_manager import ModelManager, format_size, MODEL_FILENAME
+    from src.version import APP_NAME, __version__, format_version
+except ImportError as exc:
+    # The one dependency Lito has is numpy, and a missing one used to
+    # end here as a bare traceback: the server never started, nothing
+    # listened on the port, and from a browser that looks exactly like
+    # "Lito doesn't respond".
+    _missing = (getattr(exc, 'name', '') or '').split('.')[0]
+    if _missing == 'numpy' or 'numpy' in str(exc):
+        sys.exit('Lito needs numpy, which is not installed.\n'
+                 '    pip install -r requirements.txt\n'
+                 '(numpy is the only runtime dependency - the engine, '
+                 'tokenizer and GGUF reader are all in this repo.)')
+    raise
 
 UI_DIR = os.path.join(ROOT, 'desktop', 'ui')
 
 
 class LitoServer:
     """Shared state + background workers behind the HTTP API."""
+
+    # How long a request waits for the one in front of it before saying
+    # so. Long enough for the slowest honest answer (a 180-token story
+    # on a slow CPU), short enough that nothing hangs forever.
+    GEN_TIMEOUT = 120
 
     def __init__(self, model_dir=None, search_enabled=True):
         self.mm = ModelManager(models_dir=os.path.join(ROOT, 'models'))
@@ -66,6 +84,11 @@ class LitoServer:
         # Guards thinking (long) against model swaps (fast).
         self._brain_lock = threading.Lock()
         self._load_lock = threading.Lock()
+        # Generation is single-threaded (one KV cache per engine), so
+        # replies are serialized - but with a bound. Holding the brain
+        # lock across a whole generation meant one slow or wedged reply
+        # froze every other request, which looks like "Lito died".
+        self._gen_lock = threading.Lock()
         # Download state (single active download).
         self.download_state = {'active': False, 'tag': '', 'done': 0,
                                'total': 0, 'error': None, 'model': None}
@@ -153,14 +176,21 @@ class LitoServer:
             return {'response': self.handle_command(message)}
         with self._brain_lock:
             brain = self.brain
-            if brain is None:
-                if self.brain_error:
-                    return {'response':
-                            f'(model failed to load: {self.brain_error})'}
-                return {'response': 'Still loading the model - try again in '
-                                    'a moment.', 'loading': True}
+        if brain is None:
+            if self.brain_error:
+                return {'response':
+                        f'(model failed to load: {self.brain_error})'}
+            return {'response': 'Still loading the model - try again in '
+                                'a moment.', 'loading': True}
+        if not self._gen_lock.acquire(timeout=self.GEN_TIMEOUT):
+            return {'response': 'Still working on the previous message - '
+                                'give me a moment and try again.',
+                    'busy': True}
+        try:
             reply = brain.think(message)
-            return {'response': reply}
+        finally:
+            self._gen_lock.release()
+        return {'response': reply, 'source': brain.last_source}
 
     def handle_command(self, message):
         """Slash commands, mirroring the terminal chat."""
@@ -172,8 +202,8 @@ class LitoServer:
         if cmd in ('/quit', '/exit'):
             return '(the desktop app keeps running - just close the window)'
         if cmd == '/help':
-            lines = ['Commands: /help /info /model /reset /extensions '
-                     '/generate']
+            lines = ['Commands: /help /info /model /brains /reset '
+                     '/extensions /generate']
             for c, help_text, name in self.ext.command_help():
                 lines.append(f'  {c:12s} - {help_text}  [{name} extension]')
             return '\n'.join(lines)
@@ -190,6 +220,8 @@ class LitoServer:
             return 'Conversation reset.'
         if cmd == '/extensions':
             return self.extensions_text(args)
+        if cmd == '/brains':
+            return self.brains_text()
         if cmd == '/model':
             if brain and brain.loaded and getattr(brain, 'model', None):
                 return brain.model.build_summary()
@@ -213,6 +245,74 @@ class LitoServer:
         if reply:
             return reply
         return f'Unknown command: {cmd}'
+
+    def brains_text(self):
+        """Every source that can answer you, and whether it is awake.
+
+        Lito is not one model - a reply can come from a neural net, a
+        dictionary, a retrieval index, a hand-written extension or the
+        web. Each reply is now labelled with its origin; this lists the
+        origins that exist.
+        """
+        brain = self.brain
+        loaded = bool(brain and brain.loaded)
+        rows = []
+
+        summary = ''
+        if loaded and getattr(brain, 'model', None):
+            try:
+                summary = brain.model.build_summary()
+            except Exception:
+                summary = ''
+        rows.append(('chat model',
+                     'on' if loaded else 'off',
+                     summary or 'neural answers and conversation'))
+        rows.append(('story model',
+                     'on' if loaded else 'off',
+                     'the same net, prompted for TinyStories prose'))
+
+        n_docs = 0
+        if brain is not None:
+            try:
+                n_docs = sum(1 for _ in brain._iter_kb_documents())
+            except Exception:
+                n_docs = 0
+        rows.append(('knowledge base', 'on' if n_docs else 'off',
+                     f'{n_docs} curated documents, BM25 retrieval'
+                     if n_docs else 'no documents'))
+
+        n_words = 0
+        if brain is not None:
+            try:
+                brain.dictionary._ensure_words()
+                n_words = len(brain.dictionary._words)
+            except Exception:
+                n_words = 0
+        rows.append(('dictionary', 'on' if n_words else 'off',
+                     f'{n_words:,} words: definitions, spelling, synonyms'
+                     if n_words else 'not loaded'))
+
+        rows.append(('small talk', 'on',
+                     'greetings, identity and other canned replies'))
+
+        search_on = bool(brain and getattr(brain, 'search_enabled', False))
+        rows.append(('web search', 'on' if search_on else 'off',
+                     'live lookups - toggle with /search on'))
+
+        for ext in self.ext.extensions:
+            rows.append((ext.name,
+                         'on' if self.ext.is_enabled(ext.name) else 'off',
+                         ext.description or 'extension'))
+
+        width = max(len(r[0]) for r in rows)
+        lines = [f'{len(rows)} brains - every reply is labelled with the '
+                 f'one that answered:', '']
+        for name, state, note in rows:
+            mark = '*' if state == 'on' else '-'
+            lines.append(f'  {mark} {name:<{width}}  {note}')
+        lines.append('')
+        lines.append('  * ready     - off')
+        return '\n'.join(lines)
 
     def extensions_text(self, args=''):
         args = (args or '').strip().lower()
@@ -469,7 +569,22 @@ def main():
     state = LitoServer(model_dir=args.dir,
                        search_enabled=not args.no_search)
     handler = make_handler(state)
-    httpd = ThreadingHTTPServer((args.host, args.port), handler)
+    try:
+        httpd = ThreadingHTTPServer((args.host, args.port), handler)
+    except OSError as exc:
+        # Usually an older Lito still running. The old one keeps serving
+        # (possibly an older model), so the symptom is "my changes did
+        # nothing" rather than an obvious crash.
+        import errno
+        if exc.errno in (errno.EADDRINUSE, errno.EACCES):
+            why = ('is already in use - another Lito is probably still '
+                   'running' if exc.errno == errno.EADDRINUSE
+                   else 'needs permission to bind')
+            sys.exit(f'Port {args.port} {why}.\n'
+                     f'    pkill -f server.py      # stop the old one\n'
+                     f'    python server.py --port {args.port + 1}   '
+                     f'# ...or use another port')
+        raise
     httpd.daemon_threads = True
     url = f'http://127.0.0.1:{httpd.server_address[1]}'
     print(f'{APP_NAME} {format_version(__version__)} API server')

@@ -15,6 +15,7 @@ Pipeline for every message:
 
 import os
 import re
+import unicodedata
 import sys
 from typing import Dict, List, Optional, Tuple
 
@@ -73,6 +74,7 @@ class AIBrain:
         # True once any clause of the current turn got a real answer from a
         # concrete source (social, dictionary, knowledge, search, learning).
         self._turn_answered = False
+        self.last_source = ''
         # Optional extensions (calculator, dice, ...). A shared manager can
         # be injected (the GUI does this so its toggles apply immediately);
         # by default every brain builds its own from extensions/.
@@ -106,6 +108,14 @@ class AIBrain:
             'goodnight': [
                 "Good night! Sleep well.",
                 "Good night! I hope you sleep well - come back any time.",
+            ],
+            'nonhuman': [
+                "I am not human - I'm a computer program, an AI assistant "
+                "called Lito. Real enough to chat with, though!",
+                "No, I'm an AI: a small neural network running on your own "
+                "machine. No body, no coffee breaks.",
+                "I'm not a person - I'm Lito, software that reads what you "
+                "type and writes back.",
             ],
             'identity': [
                 f"I'm Lito {format_version(__version__)}, a neural network-based AI built "
@@ -346,6 +356,7 @@ class AIBrain:
         # 3. Answer each clause
         clause_answers: List[str] = []
         self._turn_answered = False
+        self.last_source = 'fallback'
         for clause in analysis.clauses[:4]:
             answer = self._answer_clause(clause, analysis)
             if answer:
@@ -380,6 +391,154 @@ class AIBrain:
         r'(tell|write|make up|give me|read)\b[^.?!]*\b'
         r'(story|stories|tale|fairy ?tale|bedtime)\b', re.I)
 
+    # Words that carry no topic by themselves, so they do not count when
+    # checking whether an answer is actually about what was asked.
+    _GENERIC_FOCUS = {'many', 'much', 'long', 'old', 'big', 'far', 'kind',
+                      'type', 'sort', 'name', 'number', 'thing', 'way',
+                      # light verbs: they carry the question's shape, not
+                      # its subject ("how does photosynthesis work" is
+                      # about photosynthesis)
+                      'work', 'works', 'working', 'mean', 'means', 'do',
+                      'does', 'did', 'happen', 'happens', 'use', 'uses',
+                      'used', 'make', 'makes', 'made', 'get', 'gets',
+                      'go', 'goes', 'call', 'called', 'say', 'says'}
+
+    @staticmethod
+    def _covers_focus(answer: str, clause: Clause) -> bool:
+        """True if `answer` actually mentions what the clause asked about.
+
+        BM25 is happy to answer "how many days are in a week" with a
+        document about the Earth's 365.25-day orbit: it matched "days"
+        and ignored "week". Requiring every content word of the question
+        to appear in the answer is a cheap, strict topicality test.
+        """
+        terms = [t for t in (clause.focus or [])
+                 if t and t.lower() not in AIBrain._GENERIC_FOCUS]
+        if not terms:
+            return True
+        low = (answer or '').lower()
+        for term in terms:
+            stem = term.lower().rstrip('s')[:6] or term.lower()
+            if stem not in low:
+                return False
+        return True
+
+    _COUNT_RE = re.compile(r'^\s*how (many|much)\b', re.I)
+
+    def _is_fact_question(self, clause: Clause) -> bool:
+        """A short, *closed* factual question - one with a single right
+        answer the model was trained on.
+
+        Two shapes qualify. "What is the capital of France" arrives as a
+        definition request naming two things (a real definition request
+        names one: "what is gravity"), and "how many days are in a week"
+        counts something. Explanations ("why is the sky blue", "how does
+        photosynthesis work") are deliberately excluded: the knowledge
+        base answers those properly, while a 5.7M model invents.
+        """
+        if not clause.is_question:
+            return False
+        if len((clause.text or '').split()) > 10:
+            return False
+        content = [t for t in (clause.focus or [])
+                   if t and t.lower() not in self._GENERIC_FOCUS]
+        if self._COUNT_RE.match(clause.text or ''):
+            return bool(content)
+        if clause.question_type != 'definition':
+            return False
+        return len(content) >= 2
+
+    def _model_fact_answer(self, clause: Clause,
+                           analysis: Optional[Analysis] = None) -> str:
+        """Let the chat model answer a short factual question - but only
+        when it is clean English, on topic and brief. Everything else
+        falls through to the dictionary, knowledge base and search.
+
+        The model is asked in the user's own words. Clause text is
+        normalised (lower-cased, punctuation stripped) for retrieval,
+        and that version is measurably worse as a prompt: "how many days
+        are in a week" draws the capabilities blurb, while "How many
+        days are in a week?" - what the person actually typed - draws
+        "There are seven days in a week."
+        """
+        if not self.loaded:
+            return ''
+        prompt = self._model_prompt(clause, analysis)
+        if not prompt:
+            return ''
+        guess = self._generate_with_model(prompt, max_tokens=48,
+                                          temperature=0.0)
+        if not guess or len(guess) > 200:
+            return ''
+        if not self._covers_focus(guess, clause):
+            return ''
+        readable, _why = looks_like_english(guess, self.dictionary)
+        if not readable:
+            return ''
+        # Does it *know*, or is it guessing? A fact the model learned
+        # survives resampling - "The capital of Peru is Lima" comes back
+        # identical every time. A fact it never saw wobbles: "a spider
+        # has eight legs" / "a spider has four equal sides". Agreement
+        # across samples is the cheapest confidence signal there is, and
+        # a wobble sends the question on to the knowledge base.
+        key = self._fact_key(guess)
+        for seed in self._FACT_SEEDS:
+            alt = self._generate_with_model(prompt, max_tokens=48,
+                                            temperature=0.4, seed=seed)
+            if self._fact_key(alt) != key:
+                return ''
+        return guess
+
+    _FACT_SEEDS = (7, 99)
+
+    @staticmethod
+    def _model_prompt(clause: Clause, analysis) -> str:
+        """The user's words, written the way the model was trained.
+
+        Two things matter. Use the *raw* text: clause.text is lower-cased
+        and stripped of punctuation for retrieval, and feeding that to
+        the model draws the generic capabilities blurb. Then sentence-case
+        it - the model is trained on properly written prose and is
+        genuinely case-brittle: "How many days are in a week?" answers
+        "There are seven days in a week", while "how many days..."
+        answers "I'm good, thanks!". Capitalising the first letter and
+        restoring the question mark costs nothing and recovers the right
+        answer. (A lower-case proper noun mid-sentence can still trip it
+        - "capital of france" produces "India" - but the on-topic check
+        rejects those instead of passing them on.)
+        """
+        raw = ''
+        if analysis is not None and getattr(analysis, 'original', '') \
+                and len(analysis.clauses) == 1:
+            raw = analysis.original.strip()
+        if not raw:
+            raw = (clause.text or '').strip()
+        if not raw:
+            return ''
+        if raw[0].islower():
+            raw = raw[0].upper() + raw[1:]
+        if not raw.endswith(('?', '.', '!')):
+            raw += '?' if clause.is_question else '.'
+        return raw
+
+    @staticmethod
+    def _fact_key(text: str) -> str:
+        """Normalised form used to compare two samples of one answer."""
+        return re.sub(r'[^a-z0-9 ]+', '', (text or '').lower()).strip()
+
+    def _from(self, source: str, answer: str) -> str:
+        """Record which brain produced this answer, and return it.
+
+        Lito answers from several places - the conversation model, the
+        dictionary, the knowledge base, web search, and any extension -
+        and until now the reply arrived with no hint of which. Naming
+        the source makes a wrong answer diagnosable instead of
+        mysterious, and `/brains` can show what is actually wired up.
+        """
+        self.last_source = source
+        self._turn_answered = True
+        return answer
+
     def _answer_clause(self, clause: Clause, analysis: Analysis) -> str:
         """Produce the best answer for a single clause."""
         text = clause.text
@@ -389,62 +548,66 @@ class AIBrain:
             story = self._generate_with_model(text, max_tokens=180)
             readable, _why = looks_like_english(story, self.dictionary)
             if readable and len(story) > 60:
-                self._turn_answered = True
-                return story
+                return self._from('story model', story)
 
         # -- Small talk & identity --------------------------------------
         small = self._match_small_talk(clause)
         if small:
-            self._turn_answered = True
-            return small
+            return self._from('small talk', small)
 
         # -- Optional extensions (calculator, dice, ...) ------------------
         if self.extensions is not None:
             answer = self.extensions.try_handle(text, self)
             if answer:
-                self._turn_answered = True
-                return answer
+                return self._from(
+                    self.extensions.last_handler or 'extension', answer)
 
         # -- Explicit search requests ------------------------------------
         if clause.question_type == 'search' and clause.search_query:
             answer = self._answer_search(clause.search_query)
             if answer:
-                self._turn_answered = True
-                return answer
-            self._turn_answered = True
-            return self._honest_unknown(clause)
+                return self._from('web search', answer)
+            return self._from('honest unknown', self._honest_unknown(clause))
+
+        # -- Short factual questions: ask the model first ----------------
+        # The dictionary answers "what is the capital of France" with a
+        # WordNet gloss of the phrase, and BM25 answers "how many days
+        # are in a week" with the Earth's orbital period. The model was
+        # trained on exactly these and says "The capital of France is
+        # Paris." - so it gets first refusal, and only when its answer
+        # is clean, short and on topic.
+        if self._is_fact_question(clause):
+            guess = self._model_fact_answer(clause, analysis)
+            if guess:
+                return self._from('chat model', guess)
 
         # -- Dictionary intents ------------------------------------------
         if clause.question_type == 'definition':
             answer = self._answer_definition(clause, analysis)
             if answer:
-                self._turn_answered = True
-                return answer
+                return self._from('dictionary', answer)
 
         if clause.question_type == 'spell':
-            self._turn_answered = True
-            return self._answer_spell(clause)
+            return self._from('dictionary', self._answer_spell(clause))
 
         if clause.question_type == 'isword':
-            self._turn_answered = True
-            return self._answer_isword(clause)
+            return self._from('dictionary', self._answer_isword(clause))
 
         if clause.question_type == 'synonyms':
-            self._turn_answered = True
-            return self._answer_synonyms(clause)
+            return self._from('dictionary', self._answer_synonyms(clause))
 
         # -- Yes/no questions --------------------------------------------
         if clause.question_type == 'yesno':
             answer = self._answer_yesno(clause)
             if answer:
-                self._turn_answered = True
-                return answer
+                return self._from('knowledge base', answer)
 
         # -- Knowledge retrieval -----------------------------------------
         doc_id, score, coverage, knowledge, confident = self._retrieve_knowledge(clause)
+        if knowledge and confident and not self._covers_focus(knowledge, clause):
+            confident = False          # matched a word, missed the subject
         if knowledge and confident:
-            self._turn_answered = True
-            return knowledge
+            return self._from('knowledge base', knowledge)
 
         # -- Bare topic mention ("minecraft", "quantum computing") ---------
         # A short clause that only names something is treated as "tell me
@@ -452,8 +615,7 @@ class AIBrain:
         if not clause.question_type:
             answer = self._answer_bare_topic(clause)
             if answer:
-                self._turn_answered = True
-                return answer
+                return self._from('knowledge base', answer)
 
         # -- Web search fallback (only for question-like clauses) ----------
         question_like = (clause.is_question or clause.question_type
@@ -461,27 +623,23 @@ class AIBrain:
         if self.search.enabled and question_like:
             answer = self._answer_search(clause.text)
             if answer:
-                self._turn_answered = True
-                return answer
+                return self._from('web search', answer)
 
         # -- Weak local knowledge, but only when it genuinely covers the
         #    question (weighted coverage >= 0.5) - otherwise an honest
         #    "I don't know" beats a coincidental keyword match. --------------
         usable_weak = knowledge and score >= KNOWLEDGE_WEAK_THRESHOLD and \
-            coverage >= 0.5
+            coverage >= 0.5 and self._covers_focus(knowledge, clause)
         if usable_weak:
-            self._turn_answered = True
-            return knowledge
+            return self._from('knowledge base', knowledge)
         if clause.question_type:
-            self._turn_answered = True
-            return self._honest_unknown(clause)
+            return self._from('honest unknown', self._honest_unknown(clause))
 
         # -- A statement that mentions a word we don't know at all: look it
         #    up online, learn it and answer with what was learned ----------
         answer = self._respond_to_statement(clause)
         if answer:
-            self._turn_answered = True
-            return answer
+            return self._from('learned word', answer)
 
         return self._fallback_answer(analysis, clause)
 
@@ -534,6 +692,15 @@ class AIBrain:
 
         if re.search(r"how (are|is) (you|it going|things|your day)", text):
             return pick('howareyou')
+
+        # "are you human?" is a question about what Lito is, not a topic
+        # to retrieve documents about - BM25 used to answer it with an
+        # article that happened to contain the word "human".
+        if re.fullmatch(r"(?:so )?(?:are|r) (?:you|u) (?:a |an )?"
+                        r"(?:human|humans|real|alive|a person|person|robot|"
+                        r"a robot|bot|a bot|ai|an ai|machine|a machine|"
+                        r"computer|a computer)\??", text):
+            return pick('nonhuman')
 
         # "no thanks" is a polite refusal, not gratitude
         if text in ('no thanks', 'no thank you'):
@@ -1180,12 +1347,15 @@ class AIBrain:
                 neural_words = set(alpha)
                 if not focus or not (focus & neural_words):
                     return response
+                self.last_source = 'chat model'
                 return self._blend_responses(response, neural, analysis.cleaned)
         except Exception:
             pass
         return response
 
-    def _generate_with_model(self, prompt: str, max_tokens: int = 80) -> str:
+    def _generate_with_model(self, prompt: str, max_tokens: int = 80,
+                             temperature: float = 0.3,
+                             seed: Optional[int] = None) -> str:
         """Generate an assistant reply with the GGUF model (ChatML)."""
         if not self.loaded or self.model is None:
             return ""
@@ -1202,7 +1372,8 @@ class AIBrain:
             # probability mass to spare for creative sampling.
             generated_text = self.model.chat(
                 messages, max_new_tokens=max_tokens,
-                temperature=0.3, top_p=0.9, repeat_penalty=1.1)
+                temperature=temperature, top_p=0.9, repeat_penalty=1.1,
+                seed=seed)
             return generated_text.strip()
         except Exception:
             return ""
@@ -1225,6 +1396,25 @@ class AIBrain:
     _ABBR_PERIODS = ('e.g', 'i.e', 'etc', 'vs', 'Mr', 'Mrs', 'Ms', 'Dr', 'Prof',
                      'approx', 'Inc', 'Ltd', 'Jr', 'Sr')
 
+    @staticmethod
+    def _ends_with_symbol(text: str) -> bool:
+        """An emoji already closes a sentence.
+
+        Without this the extensions' replies came back as
+        "10 kilometres = 6.214 miles 📏." - a period stranded after the
+        emoji.
+        """
+        if not text:
+            return False
+        # An emoji can end with a variation selector or a skin-tone
+        # modifier (🌡️ is U+1F321 U+FE0F), so step back past those
+        # before asking what the final character really is.
+        tail = text.rstrip('\ufe0f\ufe0e\u200d')
+        tail = tail.rstrip(''.join(chr(c) for c in range(0x1F3FB, 0x1F400)))
+        if not tail:
+            return False
+        return unicodedata.category(tail[-1]) in ('So', 'Sk', 'Cs')
+
     def _post_process(self, response: str) -> str:
         """Clean up and improve response quality."""
         response = ' '.join(response.split())
@@ -1233,7 +1423,8 @@ class AIBrain:
         # from neural generation), but only when the leftover tail is long
         # enough to be a real incomplete sentence, and only at real
         # sentence-final punctuation (not the periods inside 'e.g.').
-        if response and response[-1] not in '.!?\'")':
+        if response and response[-1] not in '.!?\'")' \
+                and not self._ends_with_symbol(response):
             cut = -1
             for i in range(len(response) - 1, 0, -1):
                 if response[i] in '.!?':
@@ -1259,11 +1450,17 @@ class AIBrain:
     # Utilities
     # ------------------------------------------------------------------
 
-    def reset_conversation(self):
-        """Reset conversation history."""
+    def reset_conversation(self, announce: bool = False):
+        """Reset conversation history.
+
+        Silent by default: this is called by the API, the tests and the
+        evaluation harness, where a stray print corrupts the output.
+        The interactive CLI passes announce=True.
+        """
         self.conversation_history = []
         self.last_topic = ''
-        print("Conversation history cleared.")
+        if announce:
+            print("Conversation history cleared.")
 
     def set_search_enabled(self, enabled: bool) -> None:
         self.search.enabled = enabled

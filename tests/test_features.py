@@ -409,6 +409,432 @@ def brain_spelling_note():
     assert 'serendipity' in response.lower(), response
 
 
+# ----------------------------------------------------------------------
+# Which brain answered (source attribution + routing arbiter)
+# ----------------------------------------------------------------------
+
+@test
+def brain_reports_its_source():
+    """Every reply says which brain produced it.
+
+    Without this label a wrong answer is just a wrong answer; with it
+    you know whether to fix the model, the knowledge base, the router
+    or an extension.
+    """
+    brain = get_brain()
+    cases = [
+        ('hello', 'small talk'),
+        ('what is 2 + 2', 'calculator'),
+        ('tell me a story', 'story model'),
+        ('what does serendipity mean', 'dictionary'),
+    ]
+    for message, expected in cases:
+        brain.reset_conversation()
+        brain.think(message)
+        assert brain.last_source == expected, (
+            f'{message!r} -> {brain.last_source!r}, expected {expected!r}')
+
+
+@test
+def brain_source_is_never_blank():
+    brain = get_brain()
+    for message in ('hello', 'what is gravity', 'asdfgh qwerty',
+                    'the sky is blue', 'why is the sky blue'):
+        brain.reset_conversation()
+        brain.think(message)
+        assert brain.last_source, f'no source recorded for {message!r}'
+
+
+@test
+def brain_short_facts_go_to_the_model():
+    """A closed factual question must reach the chat model.
+
+    Retrieval used to win these and answer them wrongly: "how many days
+    are in a week" came back with the Earth's 365.25-day orbit because
+    the document contained the word "days", and "what is the capital of
+    France" came back as a WordNet gloss of the whole phrase - while
+    the model itself answered "seven" and "Paris" correctly.
+    """
+    brain = get_brain()
+    if not brain.loaded:
+        print('    (no model loaded - skipping)')
+        return
+    brain.reset_conversation()
+    reply = brain.think('what is the capital of France')
+    assert brain.last_source == 'chat model', (
+        f'answered by {brain.last_source!r}: {reply}')
+    assert 'paris' in reply.lower(), reply
+
+    # "how many days are in a week" is now owned by the units brain,
+    # which is exact where the net only guesses - but it must still be
+    # answered, in either case, and never from a document about the
+    # Earth's 365.25-day orbit.
+    for message in ('How many days are in a week?',
+                    'how many days are in a week?'):
+        brain.reset_conversation()
+        reply = brain.think(message)
+        assert brain.last_source in ('units', 'chat model'), (
+            f'{message!r} answered by {brain.last_source!r}: {reply}')
+        assert 'seven' in reply.lower() or ' 7 ' in reply, reply
+
+
+@test
+def brain_explanations_stay_with_the_knowledge_base():
+    """The arbiter must not hand *open* questions to a 5.7M model.
+
+    "why is the sky blue" has a curated, correct answer locally; the
+    model invents ("The sky looks blue, blue, and green grass is
+    blue."). Only closed questions - counts and "capital of X" - are
+    the model's to answer.
+    """
+    brain = get_brain()
+    for message in ('why is the sky blue', 'how does photosynthesis work'):
+        brain.reset_conversation()
+        reply = brain.think(message)
+        assert brain.last_source == 'knowledge base', (
+            f'{message!r} answered by {brain.last_source!r}: {reply}')
+
+
+@test
+def brain_covers_focus_rejects_off_topic_answers():
+    """The on-topic check behind the arbiter."""
+    brain = get_brain()
+    from src.nlp import Clause
+    clause = Clause(text='what is the capital of france', is_question=True,
+                    question_type='definition', negated=False,
+                    focus=['capital', 'france'])
+    assert brain._covers_focus('The capital of France is Paris.', clause)
+    assert not brain._covers_focus('The capital of India is New Delhi.',
+                                   clause)
+    # generic focus words carry no topic and must not be required
+    generic = Clause(text='how many days are in a week', is_question=True,
+                     question_type='how', negated=False,
+                     focus=['many', 'days', 'week'])
+    assert brain._covers_focus('There are seven days in a week.', generic)
+
+
+@test
+def brain_is_human_question_is_not_retrieval():
+    """"are you human?" asks what Lito is.
+
+    BM25 used to answer it with an article that merely contained the
+    word "human" ("Communication is key to human connection...").
+    """
+    brain = get_brain()
+    for message in ('are you human?', 'are you a robot', 'are you real?'):
+        brain.reset_conversation()
+        reply = brain.think(message).lower()
+        assert brain.last_source == 'small talk', (
+            f'{message!r} answered by {brain.last_source!r}: {reply}')
+        assert any(k in reply for k in ('not', "n't", 'no,', 'ai')), reply
+
+
+@test
+def brain_reset_conversation_is_silent():
+    """Called by the API, the tests and the eval harness - a stray
+    print there corrupts machine-readable output."""
+    import io
+    import contextlib
+    brain = get_brain()
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        brain.reset_conversation()
+    assert buf.getvalue() == '', repr(buf.getvalue())
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        brain.reset_conversation(announce=True)
+    assert 'clear' in buf.getvalue().lower(), repr(buf.getvalue())
+
+
+@test
+def extension_manager_records_the_handler():
+    """try_handle() names the extension that replied, and clears the
+    name when none does - that is what labels a reply 'dice'."""
+    brain = get_brain()
+    mgr = brain.extensions
+    assert mgr.try_handle('roll 2d6', brain)
+    assert mgr.last_handler == 'dice', mgr.last_handler
+    # a message no extension claims must clear the previous name,
+    # otherwise the next reply inherits a stale label
+    assert not mgr.try_handle('tell me about the ocean', brain)
+    assert mgr.last_handler == '', mgr.last_handler
+
+
+@test
+def server_brains_command_lists_every_brain():
+    import server
+    st = server.LitoServer(search_enabled=False)
+    st.load_brain(st.resolve_model_path())
+    text = st.brains_text()
+    for name in ('chat model', 'story model', 'knowledge base',
+                 'dictionary', 'small talk', 'web search',
+                 'calculator', 'dice'):
+        assert name in text, f'{name!r} missing from /brains:\n{text}'
+    assert 'documents' in text
+    # /help must advertise it
+    assert '/brains' in st.handle_command('/help')
+
+
+@test
+def server_chat_response_carries_the_source():
+    import server
+    st = server.LitoServer(search_enabled=False)
+    st.load_brain(st.resolve_model_path())
+    out = st.chat('hello')
+    assert out.get('source') == 'small talk', out
+    assert out.get('response')
+
+
+@test
+def desktop_ui_renders_the_source_chip():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def slurp(*parts):
+        with open(os.path.join(root, *parts), encoding='utf-8') as fh:
+            return fh.read()
+
+    js = slurp('desktop', 'ui', 'app.js')
+    css = slurp('desktop', 'ui', 'style.css')
+    assert 'sourceChip' in js, 'app.js does not build a source chip'
+    assert 'r.source' in js, 'app.js ignores the source field'
+    assert '.source-chip' in css, 'style.css has no chip styling'
+
+
+# ----------------------------------------------------------------------
+# New deterministic brains: units and memory
+# ----------------------------------------------------------------------
+
+@test
+def units_converts_exactly():
+    """Conversions must be exact - this is why they are not the net's
+    job. A 5.7M model guesses arithmetic with total confidence."""
+    from extensions import units
+    cases = [
+        ('convert 10 km to miles', '6.214'),
+        ('5 kg to lb', '11.023'),
+        ('how many inches in a foot', '12'),
+        ('how many feet in a mile', '5,280'),
+        ('how many minutes in an hour', '60'),
+        ('1 gb in mb', '1,000'),
+        ('convert 2.5 hours to minutes', '150'),
+    ]
+    for text, expected in cases:
+        reply = units.handle(text, None)
+        assert expected in reply, f'{text!r} -> {reply!r}, want {expected}'
+
+
+@test
+def units_handles_temperature_affinely():
+    """Temperature is an offset scale, not a ratio: 20C is 68F, not 0."""
+    from extensions import units
+    assert '68' in units.handle('20 C in F', None)
+    assert '100' in units.handle('212 f to c', None)
+    assert '273' in units.handle('0 c to k', None)
+
+
+@test
+def units_reads_naturally():
+    """A question deserves a sentence, with the right article."""
+    from extensions import units
+    assert units.handle('how many days are in a week?', None).startswith(
+        'There are 7 days in a week')
+    assert 'in an hour' in units.handle('how many minutes in an hour', None)
+    assert 'in an ounce' in units.handle('how many grams in an ounce', None)
+    # singular reads "1 litre", never "1 litres"
+    assert '1 litre =' in units.handle('1 litre to ml', None)
+
+
+@test
+def units_refuses_nonsense_and_keeps_out_of_the_way():
+    """Converting kilometres to kilograms is not a conversion, and the
+    extension must not hijack ordinary sentences."""
+    from extensions import units
+    assert not units.can_handle('convert 10 km to kg')
+    for text in ('hello', 'what is the capital of France',
+                 'tell me a story', 'what is 2 + 2',
+                 'how many legs does a spider have'):
+        assert not units.can_handle(text), text
+
+
+@test
+def memory_remembers_and_forgets():
+    from extensions import memory
+    store = memory._STORE
+    backup = memory._load()
+    try:
+        memory._save({})
+        assert 'Sam' in memory.handle('remember my name is Sam', None)
+        assert memory.handle('what is my name?', None) == 'Your name is Sam.'
+        # verb phrases read as sentences, not as slots
+        memory.handle('remember that I live in Miami', None)
+        assert memory.handle('where do I live?', None) == 'You live in Miami.'
+        # British and American spellings hit one slot
+        memory.handle('remember my favourite colour is blue', None)
+        assert 'blue' in memory.handle("what's my favorite color", None)
+        listing = memory.handle('what do you remember?', None)
+        assert 'Sam' in listing and 'Miami' in listing
+        assert 'Forgotten' in memory.handle('forget my name', None)
+        assert not memory.can_handle('what is my name?')
+        assert 'Forgotten all' in memory.handle('forget all', None)
+        assert 'not remembering anything' in \
+            memory.handle('what do you remember?', None)
+    finally:
+        memory._save(backup)
+        if not backup and os.path.exists(store):
+            os.remove(store)
+
+
+@test
+def memory_only_claims_what_it_knows():
+    """An unanswerable "what is my X" must fall through to the rest of
+    the brain rather than being swallowed by an empty memory."""
+    from extensions import memory
+    backup = memory._load()
+    try:
+        memory._save({})
+        assert not memory.can_handle('what is my name?')
+        assert not memory.can_handle('what is the capital of France')
+        assert not memory.can_handle('hello')
+        assert not memory.can_handle('tell me a story')
+        # nothing is stored unless the user says so
+        assert not memory.can_handle('my name is Sam')
+        assert memory._load() == {}
+    finally:
+        memory._save(backup)
+
+
+@test
+def memory_survives_a_restart():
+    """Written to disk, so it outlives the process - that is the whole
+    point of a memory the three-turn context window cannot provide."""
+    from extensions import memory
+    backup = memory._load()
+    try:
+        memory._save({})
+        memory.handle('remember my name is Ada', None)
+        assert memory._load().get('name') == 'Ada'
+        reloaded = memory._load()        # fresh read from disk
+        assert reloaded.get('name') == 'Ada', reloaded
+    finally:
+        memory._save(backup)
+
+
+@test
+def new_brains_are_discovered():
+    mgr = ExtensionManager()
+    names = [e.name for e in mgr.extensions]
+    for expected in ('calculator', 'datetime', 'dice', 'memory', 'units'):
+        assert expected in names, f'{expected} not discovered: {names}'
+    for ext in mgr.extensions:
+        assert ext.description, f'{ext.name} has no description'
+        for cmd in ext.commands:
+            assert cmd.startswith('/'), (ext.name, cmd)
+
+
+@test
+def post_process_leaves_emoji_endings_alone():
+    """"10 km = 6.2 miles 📏." - that stranded period was real.
+
+    The sentence-finisher only knew ASCII punctuation, so every
+    extension reply picked up a period after its emoji. Note that an
+    emoji can end with a variation selector (🌡️ is two codepoints).
+    """
+    brain = get_brain()
+    for text in ('20°C = 68°F 🌡️', '10 km = 6.214 miles 📏',
+                 'Got it - your name is Sam 🧠'):
+        assert brain._post_process(text) == text, brain._post_process(text)
+    # a reply that merely *starts* with an emoji still needs its stop
+    assert brain._post_process('🎲 You rolled a 4') == '🎲 You rolled a 4.'
+    # ordinary prose still gets its full stop
+    assert brain._post_process('hello there') == 'Hello there.'
+
+
+# ----------------------------------------------------------------------
+# Learning-rate schedules (src/schedule.py - no torch needed)
+# ----------------------------------------------------------------------
+
+@test
+def cosine_schedule_is_unchanged():
+    """The refactor that added WSD must not move the default.
+
+    This reproduces the pre-refactor formula exactly and compares.
+    """
+    import math
+    from src.schedule import lr_multiplier
+
+    def original(step, steps, max_minutes=0, elapsed=0.0):
+        warmup = max(10, steps // 50)
+        if step < warmup:
+            return (step + 1) / warmup
+        t = (step - warmup) / max(1, steps - warmup)
+        if max_minutes:
+            t = max(t, elapsed / (max_minutes * 60))
+        return 0.1 + 0.45 * (1 + math.cos(math.pi * min(1.0, t)))
+
+    for steps in (100, 1000, 2111):
+        for step in range(0, steps, 13):
+            for minutes, elapsed in ((0, 0.0), (90, 1200.0), (90, 5400.0)):
+                want = original(step, steps, minutes, elapsed)
+                got = lr_multiplier(
+                    step, steps, 'cosine', elapsed=elapsed,
+                    max_seconds=minutes * 60 if minutes else 0.0)
+                assert abs(want - got) < 1e-12, (step, steps, want, got)
+
+
+@test
+def wsd_schedule_stays_flat_then_decays():
+    """Warmup, a long stable leg, then a short anneal."""
+    from src.schedule import lr_multiplier, warmup_steps
+    steps = 1000
+    warm = warmup_steps(steps)
+    assert lr_multiplier(0, steps, 'wsd') < 0.2          # warming up
+    assert abs(lr_multiplier(warm, steps, 'wsd') - 1.0) < 1e-9
+    # flat across the middle
+    for step in (100, 300, 500, 700, 890):
+        assert abs(lr_multiplier(step, steps, 'wsd') - 1.0) < 1e-9, step
+    # decaying over the last 10%, monotonically, down to min_lr_frac
+    prev = 1.0
+    for step in (910, 940, 970, 999):
+        now = lr_multiplier(step, steps, 'wsd')
+        assert now < prev, (step, now, prev)
+        prev = now
+    assert abs(lr_multiplier(steps, steps, 'wsd') - 0.1) < 1e-9
+
+
+@test
+def wsd_pure_stable_leg_never_decays():
+    """--decay_frac 0 is what makes CI runs compound: train, checkpoint,
+    resume, and the learning rate never winds down in between."""
+    from src.schedule import lr_multiplier, warmup_steps
+    steps = 500
+    for step in range(warmup_steps(steps), steps + 1, 25):
+        got = lr_multiplier(step, steps, 'wsd', decay_frac=0.0)
+        assert abs(got - 1.0) < 1e-9, (step, got)
+
+
+@test
+def wsd_full_decay_anneals_throughout():
+    """--decay_frac 1 is the final release run."""
+    from src.schedule import lr_multiplier, warmup_steps
+    steps = 500
+    warm = warmup_steps(steps)
+    assert abs(lr_multiplier(warm, steps, 'wsd', decay_frac=1.0) - 1.0) < 1e-9
+    mid = lr_multiplier(steps // 2, steps, 'wsd', decay_frac=1.0)
+    assert 0.4 < mid < 0.7, mid
+    assert abs(lr_multiplier(steps, steps, 'wsd', decay_frac=1.0) - 0.1) < 1e-9
+
+
+@test
+def trainer_exposes_the_schedule_flags():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, 'train_big.py'), encoding='utf-8') as fh:
+        src = fh.read()
+    for flag in ('--schedule', '--decay_frac', '--min_lr_frac'):
+        assert flag in src, f'{flag} missing from train_big.py'
+    assert 'lr_multiplier(' in src, 'trainer does not use src/schedule.py'
+    assert "default='cosine'" in src, 'default schedule changed'
+
+
 @test
 def brain_small_talk():
     brain = get_brain()

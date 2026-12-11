@@ -802,6 +802,46 @@ def every_capital_is_taught_in_every_phrasing():
 
 
 @test
+def the_corpus_teaches_sloppy_capitalisation():
+    """Nobody holds shift for a chat window.
+
+    Trained only on properly written prompts, the model became
+    case-brittle in a way that was easy to measure and embarrassing to
+    read: "How many days are in a week?" answered "There are seven days
+    in a week", while "how many days are in a week?" answered "I'm
+    good, thanks!", and a lower-case "france" produced "The capital of
+    India is New Delhi." So the corpus now shows the same questions
+    typed the way people type them.
+    """
+    import random as _random
+    import re as _re
+    from chatdata import build_chat_core, _recase
+
+    docs = build_chat_core(_random.Random(0))
+    joined = '\n'.join(docs)
+
+    # the user side must include lower-case proper nouns
+    assert _re.search(r'capital of (?:france|japan|peru|italy|spain)\b',
+                      joined), 'no lower-case country in any user turn'
+
+    # replies stay properly written - we only want generated text clean
+    for doc in docs:
+        for reply in _re.findall(
+                r'<\|im_start\|>assistant\n(.*?)<\|im_end\|>', doc,
+                _re.S):
+            letters = [c for c in reply if c.isalpha()]
+            if len(letters) > 12:
+                assert not all(c.isupper() for c in letters), reply
+                assert reply.strip()[:1] == reply.strip()[:1].upper(), reply
+
+    # _recase only ever varies case and the trailing question mark
+    rng = _random.Random(7)
+    for _ in range(200):
+        out = _recase('What is the capital of France?', rng)
+        assert out.lower().rstrip('?') == 'what is the capital of france'
+
+
+@test
 def instruction_filter_drops_list_shaped_answers():
     """Long markdown-list answers are what a tiny model turns into
     word salad with bullet points, so they are filtered out."""

@@ -97,6 +97,18 @@ jobs:
       - name: Chat quality gate (greetings, identity, facts, stories)
         run: python tools/chat_eval.py --temperature 0.0 --min-score 0.7 -v
 
+      # The same prompts, but through the whole app - routing,
+      # extensions, dictionary and knowledge base included. This is what
+      # a user actually gets, and it can be worse than the raw model:
+      # retrieval used to answer "what is the capital of France" with a
+      # dictionary gloss while the model knew "Paris". Grading only the
+      # model never showed it, so the app is graded too, and held to a
+      # higher bar because the extensions should beat the net.
+      - name: App quality gate (the reply a user actually receives)
+        run: >-
+          python tools/chat_eval.py --temperature 0.0 --through-brain
+          --min-score 0.9 -v
+
       - name: Test chat inference through the brain
         run: |
           python -c "
