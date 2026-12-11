@@ -749,6 +749,92 @@ def post_process_leaves_emoji_endings_alone():
     assert brain._post_process('hello there') == 'Hello there.'
 
 
+# ----------------------------------------------------------------------
+# Learning-rate schedules (src/schedule.py - no torch needed)
+# ----------------------------------------------------------------------
+
+@test
+def cosine_schedule_is_unchanged():
+    """The refactor that added WSD must not move the default.
+
+    This reproduces the pre-refactor formula exactly and compares.
+    """
+    import math
+    from src.schedule import lr_multiplier
+
+    def original(step, steps, max_minutes=0, elapsed=0.0):
+        warmup = max(10, steps // 50)
+        if step < warmup:
+            return (step + 1) / warmup
+        t = (step - warmup) / max(1, steps - warmup)
+        if max_minutes:
+            t = max(t, elapsed / (max_minutes * 60))
+        return 0.1 + 0.45 * (1 + math.cos(math.pi * min(1.0, t)))
+
+    for steps in (100, 1000, 2111):
+        for step in range(0, steps, 13):
+            for minutes, elapsed in ((0, 0.0), (90, 1200.0), (90, 5400.0)):
+                want = original(step, steps, minutes, elapsed)
+                got = lr_multiplier(
+                    step, steps, 'cosine', elapsed=elapsed,
+                    max_seconds=minutes * 60 if minutes else 0.0)
+                assert abs(want - got) < 1e-12, (step, steps, want, got)
+
+
+@test
+def wsd_schedule_stays_flat_then_decays():
+    """Warmup, a long stable leg, then a short anneal."""
+    from src.schedule import lr_multiplier, warmup_steps
+    steps = 1000
+    warm = warmup_steps(steps)
+    assert lr_multiplier(0, steps, 'wsd') < 0.2          # warming up
+    assert abs(lr_multiplier(warm, steps, 'wsd') - 1.0) < 1e-9
+    # flat across the middle
+    for step in (100, 300, 500, 700, 890):
+        assert abs(lr_multiplier(step, steps, 'wsd') - 1.0) < 1e-9, step
+    # decaying over the last 10%, monotonically, down to min_lr_frac
+    prev = 1.0
+    for step in (910, 940, 970, 999):
+        now = lr_multiplier(step, steps, 'wsd')
+        assert now < prev, (step, now, prev)
+        prev = now
+    assert abs(lr_multiplier(steps, steps, 'wsd') - 0.1) < 1e-9
+
+
+@test
+def wsd_pure_stable_leg_never_decays():
+    """--decay_frac 0 is what makes CI runs compound: train, checkpoint,
+    resume, and the learning rate never winds down in between."""
+    from src.schedule import lr_multiplier, warmup_steps
+    steps = 500
+    for step in range(warmup_steps(steps), steps + 1, 25):
+        got = lr_multiplier(step, steps, 'wsd', decay_frac=0.0)
+        assert abs(got - 1.0) < 1e-9, (step, got)
+
+
+@test
+def wsd_full_decay_anneals_throughout():
+    """--decay_frac 1 is the final release run."""
+    from src.schedule import lr_multiplier, warmup_steps
+    steps = 500
+    warm = warmup_steps(steps)
+    assert abs(lr_multiplier(warm, steps, 'wsd', decay_frac=1.0) - 1.0) < 1e-9
+    mid = lr_multiplier(steps // 2, steps, 'wsd', decay_frac=1.0)
+    assert 0.4 < mid < 0.7, mid
+    assert abs(lr_multiplier(steps, steps, 'wsd', decay_frac=1.0) - 0.1) < 1e-9
+
+
+@test
+def trainer_exposes_the_schedule_flags():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, 'train_big.py'), encoding='utf-8') as fh:
+        src = fh.read()
+    for flag in ('--schedule', '--decay_frac', '--min_lr_frac'):
+        assert flag in src, f'{flag} missing from train_big.py'
+    assert 'lr_multiplier(' in src, 'trainer does not use src/schedule.py'
+    assert "default='cosine'" in src, 'default schedule changed'
+
+
 @test
 def brain_small_talk():
     brain = get_brain()

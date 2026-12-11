@@ -484,6 +484,11 @@ turns amber, and `/model` in the chat prints the same line.
 pip install torch                     # plus numpy, already required
 python train_big.py                   # -> checkpoints-big/checkpoint.pt
 python train_big.py --resume          # optional: keep training
+
+# Compounding runs: chain stable legs, then anneal once for the release.
+python train_big.py --schedule wsd --decay_frac 0 --max_minutes 90
+python train_big.py --resume --schedule wsd --decay_frac 0 --max_minutes 90
+python train_big.py --resume --schedule wsd --decay_frac 1 --max_minutes 90
 # 2. export to GGUF
 python export_gguf.py                 # -> lito-chat.gguf
 # 3. the app picks it up from the repo root automatically (or drop the
@@ -503,6 +508,7 @@ reproduces the throughput rows):
 | **parallel tokenization** | the BPE pass runs one worker per core: 7.87M tokens in **85s** |
 | **`--max_minutes`** | the cosine schedule follows whichever is further along, steps or wall clock, so "train for 90 minutes" ends fully annealed on any machine |
 | **data annealing** | the last 30% of training mixes the conversation core in (up to half the batches), so the last thing the model learns is the first thing a user types. `--core_anneal` / `--core_mix` |
+| **`--schedule wsd`** | warmup → long **stable** phase → short decay, instead of annealing across the whole run. Cosine is right for one run and wrong for a sequence of them: every `--resume` restarts the anneal, so ten 90-minute CI runs give ten half-annealed models rather than one model trained for fifteen hours. With WSD the stable leg extends indefinitely and the decay is spent once, on the release build. `--decay_frac 0` = pure stable leg (chain these), `--decay_frac 1` = final anneal. Default stays `cosine`, bit-for-bit |
 
 Together, on the same 2-core box: **1,179 steps / 7.2M tokens in 62
 minutes**, validation loss **3.62 → 2.26**. The previous code spent the
