@@ -459,13 +459,23 @@ def brain_short_facts_go_to_the_model():
     if not brain.loaded:
         print('    (no model loaded - skipping)')
         return
-    for message in ('what is the capital of France',
-                    'How many days are in a week?',
+    brain.reset_conversation()
+    reply = brain.think('what is the capital of France')
+    assert brain.last_source == 'chat model', (
+        f'answered by {brain.last_source!r}: {reply}')
+    assert 'paris' in reply.lower(), reply
+
+    # "how many days are in a week" is now owned by the units brain,
+    # which is exact where the net only guesses - but it must still be
+    # answered, in either case, and never from a document about the
+    # Earth's 365.25-day orbit.
+    for message in ('How many days are in a week?',
                     'how many days are in a week?'):
         brain.reset_conversation()
         reply = brain.think(message)
-        assert brain.last_source == 'chat model', (
+        assert brain.last_source in ('units', 'chat model'), (
             f'{message!r} answered by {brain.last_source!r}: {reply}')
+        assert 'seven' in reply.lower() or ' 7 ' in reply, reply
 
 
 @test
@@ -588,6 +598,155 @@ def desktop_ui_renders_the_source_chip():
     assert 'sourceChip' in js, 'app.js does not build a source chip'
     assert 'r.source' in js, 'app.js ignores the source field'
     assert '.source-chip' in css, 'style.css has no chip styling'
+
+
+# ----------------------------------------------------------------------
+# New deterministic brains: units and memory
+# ----------------------------------------------------------------------
+
+@test
+def units_converts_exactly():
+    """Conversions must be exact - this is why they are not the net's
+    job. A 5.7M model guesses arithmetic with total confidence."""
+    from extensions import units
+    cases = [
+        ('convert 10 km to miles', '6.214'),
+        ('5 kg to lb', '11.023'),
+        ('how many inches in a foot', '12'),
+        ('how many feet in a mile', '5,280'),
+        ('how many minutes in an hour', '60'),
+        ('1 gb in mb', '1,000'),
+        ('convert 2.5 hours to minutes', '150'),
+    ]
+    for text, expected in cases:
+        reply = units.handle(text, None)
+        assert expected in reply, f'{text!r} -> {reply!r}, want {expected}'
+
+
+@test
+def units_handles_temperature_affinely():
+    """Temperature is an offset scale, not a ratio: 20C is 68F, not 0."""
+    from extensions import units
+    assert '68' in units.handle('20 C in F', None)
+    assert '100' in units.handle('212 f to c', None)
+    assert '273' in units.handle('0 c to k', None)
+
+
+@test
+def units_reads_naturally():
+    """A question deserves a sentence, with the right article."""
+    from extensions import units
+    assert units.handle('how many days are in a week?', None).startswith(
+        'There are 7 days in a week')
+    assert 'in an hour' in units.handle('how many minutes in an hour', None)
+    assert 'in an ounce' in units.handle('how many grams in an ounce', None)
+    # singular reads "1 litre", never "1 litres"
+    assert '1 litre =' in units.handle('1 litre to ml', None)
+
+
+@test
+def units_refuses_nonsense_and_keeps_out_of_the_way():
+    """Converting kilometres to kilograms is not a conversion, and the
+    extension must not hijack ordinary sentences."""
+    from extensions import units
+    assert not units.can_handle('convert 10 km to kg')
+    for text in ('hello', 'what is the capital of France',
+                 'tell me a story', 'what is 2 + 2',
+                 'how many legs does a spider have'):
+        assert not units.can_handle(text), text
+
+
+@test
+def memory_remembers_and_forgets():
+    from extensions import memory
+    store = memory._STORE
+    backup = memory._load()
+    try:
+        memory._save({})
+        assert 'Sam' in memory.handle('remember my name is Sam', None)
+        assert memory.handle('what is my name?', None) == 'Your name is Sam.'
+        # verb phrases read as sentences, not as slots
+        memory.handle('remember that I live in Miami', None)
+        assert memory.handle('where do I live?', None) == 'You live in Miami.'
+        # British and American spellings hit one slot
+        memory.handle('remember my favourite colour is blue', None)
+        assert 'blue' in memory.handle("what's my favorite color", None)
+        listing = memory.handle('what do you remember?', None)
+        assert 'Sam' in listing and 'Miami' in listing
+        assert 'Forgotten' in memory.handle('forget my name', None)
+        assert not memory.can_handle('what is my name?')
+        assert 'Forgotten all' in memory.handle('forget all', None)
+        assert 'not remembering anything' in \
+            memory.handle('what do you remember?', None)
+    finally:
+        memory._save(backup)
+        if not backup and os.path.exists(store):
+            os.remove(store)
+
+
+@test
+def memory_only_claims_what_it_knows():
+    """An unanswerable "what is my X" must fall through to the rest of
+    the brain rather than being swallowed by an empty memory."""
+    from extensions import memory
+    backup = memory._load()
+    try:
+        memory._save({})
+        assert not memory.can_handle('what is my name?')
+        assert not memory.can_handle('what is the capital of France')
+        assert not memory.can_handle('hello')
+        assert not memory.can_handle('tell me a story')
+        # nothing is stored unless the user says so
+        assert not memory.can_handle('my name is Sam')
+        assert memory._load() == {}
+    finally:
+        memory._save(backup)
+
+
+@test
+def memory_survives_a_restart():
+    """Written to disk, so it outlives the process - that is the whole
+    point of a memory the three-turn context window cannot provide."""
+    from extensions import memory
+    backup = memory._load()
+    try:
+        memory._save({})
+        memory.handle('remember my name is Ada', None)
+        assert memory._load().get('name') == 'Ada'
+        reloaded = memory._load()        # fresh read from disk
+        assert reloaded.get('name') == 'Ada', reloaded
+    finally:
+        memory._save(backup)
+
+
+@test
+def new_brains_are_discovered():
+    mgr = ExtensionManager()
+    names = [e.name for e in mgr.extensions]
+    for expected in ('calculator', 'datetime', 'dice', 'memory', 'units'):
+        assert expected in names, f'{expected} not discovered: {names}'
+    for ext in mgr.extensions:
+        assert ext.description, f'{ext.name} has no description'
+        for cmd in ext.commands:
+            assert cmd.startswith('/'), (ext.name, cmd)
+
+
+@test
+def post_process_leaves_emoji_endings_alone():
+    """"10 km = 6.2 miles 📏." - that stranded period was real.
+
+    The sentence-finisher only knew ASCII punctuation, so every
+    extension reply picked up a period after its emoji. Note that an
+    emoji can end with a variation selector (🌡️ is two codepoints).
+    """
+    brain = get_brain()
+    for text in ('20°C = 68°F 🌡️', '10 km = 6.214 miles 📏',
+                 'Got it - your name is Sam 🧠'):
+        assert brain._post_process(text) == text, brain._post_process(text)
+    # a reply that merely *starts* with an emoji still needs its stop
+    assert brain._post_process('🎲 You rolled a 4') == '🎲 You rolled a 4.'
+    # ordinary prose still gets its full stop
+    assert brain._post_process('hello there') == 'Hello there.'
 
 
 @test

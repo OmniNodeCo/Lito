@@ -29,9 +29,14 @@ English dictionary, and live web search.
   (The old tkinter GUI was removed in v1.2.1 — Python is only the AI
   engine)
 - **Optional extensions** — small plugins in `extensions/` add instant
-  skills (calculator, dice, date & time ship built-in). Toggle them per
-  session with `/extensions on|off <name>` or in the desktop app; the
-  state persists
+  skills (calculator, unit conversion, memory, dice, date & time ship
+  built-in). Toggle them per session with `/extensions on|off <name>` or
+  in the desktop app; the state persists
+- **Every answer says which brain produced it** — a reply can come from
+  the neural net, the dictionary, the knowledge base, an extension or
+  the web, and the UI labels each one. `/brains` lists them all. This is
+  not cosmetic: it is how you tell a model problem from a routing
+  problem, and it caught two wrong answers the moment it shipped
 - **Chat and answer questions** using a transformer language model trained from
   scratch, a built-in knowledge base and BM25 knowledge retrieval
 - **A real GGUF chat model, run in-house** (v1.2.6) — a from-scratch
@@ -154,6 +159,11 @@ the version database or train your own (see below).
 | `/calc <expr>` | Calculator extension — evaluate a math expression |
 | `/roll 2d6` | Dice extension — roll dice |
 | `/time` | Date & time extension — show current date and time |
+| `/convert 10 km to miles` | Units extension — convert units |
+| `/remember my name is Sam` | Memory extension — store a fact |
+| `/memories` | Memory extension — list what Lito remembers |
+| `/forget <thing>` / `/forget all` | Memory extension — forget it |
+| `/brains` | List every brain, its state and its size |
 | `/info` | Model, dictionary, version and search status |
 | `/reset`, `/help`, `/quit` | Conversation management |
 
@@ -182,15 +192,19 @@ user input
 ┌──────────────────────────────────────────────────────────┐
 │ Router (src/brain.py)                                    │
 │ 1. small talk & identity                                 │
-│ 2. optional extensions (calculator, dice, ...)           │
-│ 3. dictionary intents: define / spell / is-a-word /      │
+│ 2. optional extensions (calculator, units, memory, ...)  │
+│ 3. short *closed* questions → the chat model, if it is   │
+│    on-topic and gives the same answer when resampled     │
+│ 4. dictionary intents: define / spell / is-a-word /      │
 │    synonyms (src/dictionary.py, WordNet offline)         │
 │    └─ unknown word? search online, LEARN it, remember it │
-│ 4. BM25 retrieval over knowledge base + corpus           │
+│ 5. BM25 retrieval over knowledge base + corpus           │
 │    (score + weighted-coverage confidence)                │
-│ 5. web search fallback (src/search.py, Wikipedia + DDG)  │
-│ 6. neural blending from the trained model                │
+│ 6. web search fallback (src/search.py, Wikipedia + DDG)  │
+│ 7. neural blending from the trained model                │
 └──────────────────────────────────────────────────────────┘
+   every route records `brain.last_source`, so the reply can say
+   which of them answered
    │
    ▼
 combined answer (all clause answers joined)
@@ -278,9 +292,30 @@ def handle_command(cmd: str, args: str, brain) -> str:
 
 Lito asks every enabled extension in turn after small talk and before the
 dictionary; the first non-empty reply wins. Enabled/disabled state is
-persisted in `data/extensions.json`. Built-ins: **calculator** ("what is
-2 + 2 * 10", "15% of 200"), **dice** ("roll 2d6") and **datetime** ("what
-time is it?").
+persisted in `data/extensions.json`, and the extension that replied is
+named in `ExtensionManager.last_handler` so the answer can be labelled.
+
+Built-ins:
+
+| Extension | Examples |
+|---|---|
+| **calculator** | "what is 2 + 2 * 10", "15% of 200" |
+| **units** | "convert 10 km to miles", "20 C in F", "how many minutes in an hour" |
+| **memory** | "remember my name is Sam", "what is my name?", "forget all" |
+| **dice** | "roll 2d6", "/roll 3d8" |
+| **datetime** | "what time is it?", "what day is it today?" |
+
+`units` and `calculator` exist because exactness is not something a
+5.7M-parameter network can promise: asked for 2 + 3 the model answers
+"6", and asked how many feet are in a mile it will happily invent a
+number. Twenty lines of Python get both right every time, so those
+questions never reach the net.
+
+`memory` exists because the model's context is three turns and nothing
+survives a restart. It stores only what you explicitly ask it to
+("remember ..."), in plain JSON you can read and delete, and it answers
+"what is my X" only when it actually holds an X — otherwise the question
+falls through to the rest of the brain.
 
 ### The chat model: GGUF, run by its own engine (v1.2.6)
 

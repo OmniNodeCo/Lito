@@ -15,6 +15,7 @@ Pipeline for every message:
 
 import os
 import re
+import unicodedata
 import sys
 from typing import Dict, List, Optional, Tuple
 
@@ -1395,6 +1396,25 @@ class AIBrain:
     _ABBR_PERIODS = ('e.g', 'i.e', 'etc', 'vs', 'Mr', 'Mrs', 'Ms', 'Dr', 'Prof',
                      'approx', 'Inc', 'Ltd', 'Jr', 'Sr')
 
+    @staticmethod
+    def _ends_with_symbol(text: str) -> bool:
+        """An emoji already closes a sentence.
+
+        Without this the extensions' replies came back as
+        "10 kilometres = 6.214 miles 📏." - a period stranded after the
+        emoji.
+        """
+        if not text:
+            return False
+        # An emoji can end with a variation selector or a skin-tone
+        # modifier (🌡️ is U+1F321 U+FE0F), so step back past those
+        # before asking what the final character really is.
+        tail = text.rstrip('\ufe0f\ufe0e\u200d')
+        tail = tail.rstrip(''.join(chr(c) for c in range(0x1F3FB, 0x1F400)))
+        if not tail:
+            return False
+        return unicodedata.category(tail[-1]) in ('So', 'Sk', 'Cs')
+
     def _post_process(self, response: str) -> str:
         """Clean up and improve response quality."""
         response = ' '.join(response.split())
@@ -1403,7 +1423,8 @@ class AIBrain:
         # from neural generation), but only when the leftover tail is long
         # enough to be a real incomplete sentence, and only at real
         # sentence-final punctuation (not the periods inside 'e.g.').
-        if response and response[-1] not in '.!?\'")':
+        if response and response[-1] not in '.!?\'")' \
+                and not self._ends_with_symbol(response):
             cut = -1
             for i in range(len(response) - 1, 0, -1):
                 if response[i] in '.!?':
