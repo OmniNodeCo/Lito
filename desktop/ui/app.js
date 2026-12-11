@@ -333,7 +333,19 @@ function clearEmptyState() {
   if (empty) empty.remove();
 }
 
-function appendMsg(role, text, meta) {
+// Which brain answered. Lito is not one model: a reply can come from the
+// neural net, the dictionary, the knowledge base, an extension or the
+// web, and knowing which one turns a wrong answer into a fixable bug.
+function sourceChip(source) {
+  if (!source) return null;
+  const chip = document.createElement("span");
+  chip.className = "source-chip source-" + source.replace(/[^a-z0-9]+/gi, "-").toLowerCase();
+  chip.textContent = source;
+  chip.title = "answered by Lito's " + source;
+  return chip;
+}
+
+function appendMsg(role, text, meta, source) {
   clearEmptyState();
   const chat = $("chat");
   const msg = document.createElement("div");
@@ -346,6 +358,9 @@ function appendMsg(role, text, meta) {
   const bubble = document.createElement("div");
   bubble.className = "bubble";
   bubble.textContent = text;
+
+  const chip = role === "lito" ? sourceChip(source) : null;
+  if (chip) bubble.appendChild(chip);
 
   msg.append(avatar, bubble);
   if (meta) {
@@ -403,7 +418,7 @@ async function send() {
   try {
     const r = await post("/api/chat", { message: text });
     hideTyping();
-    appendMsg("lito", r.response || "(no response)");
+    appendMsg("lito", r.response || "(no response)", null, r.source);
   } catch (e) {
     hideTyping();
     appendMsg("lito", "(connection error — is the backend still running?)");

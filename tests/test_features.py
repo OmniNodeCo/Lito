@@ -409,6 +409,187 @@ def brain_spelling_note():
     assert 'serendipity' in response.lower(), response
 
 
+# ----------------------------------------------------------------------
+# Which brain answered (source attribution + routing arbiter)
+# ----------------------------------------------------------------------
+
+@test
+def brain_reports_its_source():
+    """Every reply says which brain produced it.
+
+    Without this label a wrong answer is just a wrong answer; with it
+    you know whether to fix the model, the knowledge base, the router
+    or an extension.
+    """
+    brain = get_brain()
+    cases = [
+        ('hello', 'small talk'),
+        ('what is 2 + 2', 'calculator'),
+        ('tell me a story', 'story model'),
+        ('what does serendipity mean', 'dictionary'),
+    ]
+    for message, expected in cases:
+        brain.reset_conversation()
+        brain.think(message)
+        assert brain.last_source == expected, (
+            f'{message!r} -> {brain.last_source!r}, expected {expected!r}')
+
+
+@test
+def brain_source_is_never_blank():
+    brain = get_brain()
+    for message in ('hello', 'what is gravity', 'asdfgh qwerty',
+                    'the sky is blue', 'why is the sky blue'):
+        brain.reset_conversation()
+        brain.think(message)
+        assert brain.last_source, f'no source recorded for {message!r}'
+
+
+@test
+def brain_short_facts_go_to_the_model():
+    """A closed factual question must reach the chat model.
+
+    Retrieval used to win these and answer them wrongly: "how many days
+    are in a week" came back with the Earth's 365.25-day orbit because
+    the document contained the word "days", and "what is the capital of
+    France" came back as a WordNet gloss of the whole phrase - while
+    the model itself answered "seven" and "Paris" correctly.
+    """
+    brain = get_brain()
+    if not brain.loaded:
+        print('    (no model loaded - skipping)')
+        return
+    for message in ('what is the capital of France',
+                    'How many days are in a week?',
+                    'how many days are in a week?'):
+        brain.reset_conversation()
+        reply = brain.think(message)
+        assert brain.last_source == 'chat model', (
+            f'{message!r} answered by {brain.last_source!r}: {reply}')
+
+
+@test
+def brain_explanations_stay_with_the_knowledge_base():
+    """The arbiter must not hand *open* questions to a 5.7M model.
+
+    "why is the sky blue" has a curated, correct answer locally; the
+    model invents ("The sky looks blue, blue, and green grass is
+    blue."). Only closed questions - counts and "capital of X" - are
+    the model's to answer.
+    """
+    brain = get_brain()
+    for message in ('why is the sky blue', 'how does photosynthesis work'):
+        brain.reset_conversation()
+        reply = brain.think(message)
+        assert brain.last_source == 'knowledge base', (
+            f'{message!r} answered by {brain.last_source!r}: {reply}')
+
+
+@test
+def brain_covers_focus_rejects_off_topic_answers():
+    """The on-topic check behind the arbiter."""
+    brain = get_brain()
+    from src.nlp import Clause
+    clause = Clause(text='what is the capital of france', is_question=True,
+                    question_type='definition', negated=False,
+                    focus=['capital', 'france'])
+    assert brain._covers_focus('The capital of France is Paris.', clause)
+    assert not brain._covers_focus('The capital of India is New Delhi.',
+                                   clause)
+    # generic focus words carry no topic and must not be required
+    generic = Clause(text='how many days are in a week', is_question=True,
+                     question_type='how', negated=False,
+                     focus=['many', 'days', 'week'])
+    assert brain._covers_focus('There are seven days in a week.', generic)
+
+
+@test
+def brain_is_human_question_is_not_retrieval():
+    """"are you human?" asks what Lito is.
+
+    BM25 used to answer it with an article that merely contained the
+    word "human" ("Communication is key to human connection...").
+    """
+    brain = get_brain()
+    for message in ('are you human?', 'are you a robot', 'are you real?'):
+        brain.reset_conversation()
+        reply = brain.think(message).lower()
+        assert brain.last_source == 'small talk', (
+            f'{message!r} answered by {brain.last_source!r}: {reply}')
+        assert any(k in reply for k in ('not', "n't", 'no,', 'ai')), reply
+
+
+@test
+def brain_reset_conversation_is_silent():
+    """Called by the API, the tests and the eval harness - a stray
+    print there corrupts machine-readable output."""
+    import io
+    import contextlib
+    brain = get_brain()
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        brain.reset_conversation()
+    assert buf.getvalue() == '', repr(buf.getvalue())
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        brain.reset_conversation(announce=True)
+    assert 'clear' in buf.getvalue().lower(), repr(buf.getvalue())
+
+
+@test
+def extension_manager_records_the_handler():
+    """try_handle() names the extension that replied, and clears the
+    name when none does - that is what labels a reply 'dice'."""
+    brain = get_brain()
+    mgr = brain.extensions
+    assert mgr.try_handle('roll 2d6', brain)
+    assert mgr.last_handler == 'dice', mgr.last_handler
+    # a message no extension claims must clear the previous name,
+    # otherwise the next reply inherits a stale label
+    assert not mgr.try_handle('tell me about the ocean', brain)
+    assert mgr.last_handler == '', mgr.last_handler
+
+
+@test
+def server_brains_command_lists_every_brain():
+    import server
+    st = server.LitoServer(search_enabled=False)
+    st.load_brain(st.resolve_model_path())
+    text = st.brains_text()
+    for name in ('chat model', 'story model', 'knowledge base',
+                 'dictionary', 'small talk', 'web search',
+                 'calculator', 'dice'):
+        assert name in text, f'{name!r} missing from /brains:\n{text}'
+    assert 'documents' in text
+    # /help must advertise it
+    assert '/brains' in st.handle_command('/help')
+
+
+@test
+def server_chat_response_carries_the_source():
+    import server
+    st = server.LitoServer(search_enabled=False)
+    st.load_brain(st.resolve_model_path())
+    out = st.chat('hello')
+    assert out.get('source') == 'small talk', out
+    assert out.get('response')
+
+
+@test
+def desktop_ui_renders_the_source_chip():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def slurp(*parts):
+        with open(os.path.join(root, *parts), encoding='utf-8') as fh:
+            return fh.read()
+
+    js = slurp('desktop', 'ui', 'app.js')
+    css = slurp('desktop', 'ui', 'style.css')
+    assert 'sourceChip' in js, 'app.js does not build a source chip'
+    assert 'r.source' in js, 'app.js ignores the source field'
+    assert '.source-chip' in css, 'style.css has no chip styling'
+
+
 @test
 def brain_small_talk():
     brain = get_brain()
