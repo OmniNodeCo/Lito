@@ -511,6 +511,44 @@ def _knowledge_qa(rng):
     return qa
 
 
+def _recase(text, rng):
+    """Rewrite a *user* turn the sloppy way people actually type.
+
+    The model was trained only on properly written prompts, and it
+    became genuinely case-brittle as a result:
+
+        "How many days are in a week?"  -> "There are seven days in a week."
+        "how many days are in a week?"  -> "I'm good, thanks!"
+        "What is the capital of France?" -> "The capital of France is Paris."
+        "what is the capital of france?" -> "The capital of India is New Delhi."
+
+    Nobody holds shift for a chat window, so the fix belongs in the
+    data: show the same question lower-cased, or without its question
+    mark, and let the model learn that neither changes the meaning.
+    Only the user side is touched - replies stay properly written,
+    because that is what we want generated.
+    """
+    roll = rng.random()
+    if roll < 0.45:
+        text = text.lower()
+    elif roll < 0.55:
+        text = text.upper()
+    if rng.random() < 0.30 and text.endswith('?'):
+        text = text[:-1]
+    return text
+
+
+def _case_augment(pairs, rng, fraction=0.5):
+    """Add sloppily-typed copies of a fraction of the Q&A pairs."""
+    extra = []
+    for user, reply in pairs:
+        if rng.random() < fraction:
+            variant = _recase(user, rng)
+            if variant != user:
+                extra.append((variant, reply))
+    return extra
+
+
 def _intent(entry):
     """Unpack an INTENTS row: (phrasings, replies[, weight])."""
     return entry[0], entry[1], (entry[2] if len(entry) > 2 else 1)
@@ -575,7 +613,8 @@ def build_chat_core(rng=None, repeat=3):
                 reply = rng.choice(replies)
                 system = (rng.choice(SYSTEM_PROMPTS)
                           if rng.random() < 0.25 else None)
-                docs.append(_doc([(user, reply)], system))
+                text = _recase(user, rng) if rng.random() < 0.35 else user
+                docs.append(_doc([(text, reply)], system))
 
     # 2. short multi-turn conversations: greeting then a real question
     qa_pool = _knowledge_qa(rng) + _number_qa(rng)
@@ -593,8 +632,11 @@ def build_chat_core(rng=None, repeat=3):
                                       'Any time!'])))
         docs.append(_doc(turns))
 
-    # 3. the knowledge itself, one turn at a time
+    # 3. the knowledge itself, one turn at a time - plus the same
+    #    questions typed the way people really type them
     for user, assistant in qa_pool:
+        docs.append(_doc([(user, assistant)]))
+    for user, assistant in _case_augment(qa_pool, rng):
         docs.append(_doc([(user, assistant)]))
 
     # 4. look-alike prompts, taught against each other
