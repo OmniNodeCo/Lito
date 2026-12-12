@@ -81,6 +81,7 @@ class LitoServer:
         self.brain = None
         self.brain_error = None
         self.brain_dir = None
+        self.model_damage = ''
         # Guards thinking (long) against model swaps (fast).
         self._brain_lock = threading.Lock()
         self._load_lock = threading.Lock()
@@ -130,16 +131,31 @@ class LitoServer:
                             search_enabled=self.search_enabled,
                             extensions=self.ext)
             brain.initialize()
+            damage = ''
             if brain.loaded and hasattr(brain.model, 'build_summary'):
                 print(f'  build: {brain.model.build_summary()}')
                 if not getattr(brain.model, 'train_info', None):
                     print('  WARNING: this model file predates v1.2.6 and is '
                           'probably the old word-salad build.')
                     print('           Check it with: python tools/doctor.py')
+                # A damaged file loads silently and then answers in
+                # symbol soup, because one NaN poisons every matmul
+                # after it. Twelve tokens is cheap; serving garbage is
+                # not.
+                checker = getattr(brain.model, 'self_check', None)
+                if callable(checker):
+                    ok, why = checker()
+                    if not ok:
+                        damage = why
+                        print(f'  WARNING: this model file looks damaged '
+                              f'({why}).')
+                        print('           Re-download or rebuild it; '
+                              'replies will be nonsense until you do.')
             with self._brain_lock:
                 self.brain = brain
                 self.brain_dir = model_path
                 self.brain_error = None
+                self.model_damage = damage
             return brain
 
     def status(self):
@@ -160,6 +176,9 @@ class LitoServer:
             # salad. Say so instead of quietly serving it.
             'stale': bool(brain and brain.loaded
                           and not getattr(brain.model, 'train_info', None)),
+            # Non-empty when the loaded file failed its integrity check:
+            # the replies will be nonsense and the UI must say why.
+            'damaged': getattr(self, 'model_damage', ''),
             'search': bool(brain.search.enabled) if brain else self.search_enabled,
         }
 

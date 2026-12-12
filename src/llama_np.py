@@ -108,10 +108,70 @@ class LlamaEngine:
 
         self.reset()
         self._param_count = int(sum(t.size for t in tensors.values()))
+        self.integrity = self._check_weights(tensors)
         if verbose:
             print(f'GGUF model loaded: {self.name} '
                   f'({self._param_count:,} parameters, '
                   f'vocab {self.vocab_size}, ctx {self.n_ctx})')
+
+    # ------------------------------------------------------------------
+    # Integrity
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _check_weights(tensors):
+        """Is this file actually a usable model?
+
+        A damaged GGUF - an interrupted download, bit rot, a half-written
+        file - loads without a murmur and then answers "hello" with
+        symbol soup, because a NaN anywhere in a weight matrix poisons
+        every matmul downstream. Silence is the worst possible response
+        to that, so the damage is named at load time.
+
+        Returns '' when the weights are sound, otherwise a short
+        description of what is wrong.
+        """
+        problems = []
+        for name, t in tensors.items():
+            if t.dtype.kind != 'f':
+                continue
+            if not np.isfinite(t).all():
+                n_bad = int((~np.isfinite(t)).sum())
+                problems.append(f'{name} has {n_bad:,} NaN/Inf values')
+                if len(problems) >= 3:
+                    break
+        if problems:
+            return '; '.join(problems)
+        # An all-zero weight matrix is not corruption in the NaN sense
+        # but it is not a trained model either.
+        for name, t in tensors.items():
+            if t.dtype.kind == 'f' and t.size > 1000 and not t.any():
+                return f'{name} is entirely zero'
+        return ''
+
+    def self_check(self, max_new_tokens=12):
+        """Generate a few tokens and report whether they are sane.
+
+        Cheap (a dozen tokens) and decisive: a model whose weights
+        survived the finite check but was exported wrongly still fails
+        here, because it cannot produce readable text.
+        """
+        if self.integrity:
+            return False, self.integrity
+        try:
+            out = self.chat([{'role': 'user', 'content': 'hello'}],
+                            max_new_tokens=max_new_tokens, temperature=0.0)
+        except Exception as exc:              # pragma: no cover - defensive
+            return False, f'generation failed: {exc}'
+        if not out or not out.strip():
+            return False, 'the model produced no output'
+        printable = sum(1 for c in out if c.isprintable() or c.isspace())
+        if printable < len(out):
+            return False, 'the model produced control characters'
+        letters = sum(1 for c in out if c.isalpha())
+        if letters < max(3, len(out) // 10):
+            return False, 'the model produced no words'
+        return True, ''
 
     # ------------------------------------------------------------------
     # Tokenizer helpers

@@ -75,18 +75,30 @@ async function refreshStatus() {
   $("model-chip-text").textContent =
     s.model ? `${s.model} · ${s.loaded ? s.params.toLocaleString() + " params" : "knowledge base"}` : "no model";
   const dot = $("model-dot");
-  dot.className = "dot " + (s.loaded ? (s.stale ? "warn" : "on") : s.loading ? "loading" : "");
+  dot.className =
+    "dot " + (s.loaded ? (s.stale || s.damaged ? "warn" : "on") : s.loading ? "loading" : "");
   // Hovering the chip says exactly which build is answering you, so
   // "why is it talking nonsense?" is one tooltip away from an answer.
   $("model-chip").title = s.build || (s.loaded ? "" : "no model loaded");
   $("foot-status").textContent = s.loading
     ? "loading model…"
     : s.loaded
-      ? (s.stale
-          ? "⚠ old model build — run tools/doctor.py"
-          : `model ready · ${s.params.toLocaleString()} params`)
+      ? (s.damaged
+          ? "⚠ model file damaged — replies will be nonsense"
+          : s.stale
+            ? "⚠ old model build — run tools/doctor.py"
+            : `model ready · ${s.params.toLocaleString()} params`)
       : "knowledge base only (download a model)";
   $("foot-status").title = s.build || "";
+  // A damaged file is worse than a stale one: it loads, reports a
+  // healthy build string, and then answers "hello" with symbol soup.
+  // Say so loudly and say what to do about it.
+  if (s.loaded && s.damaged && !state.damageWarned) {
+    state.damageWarned = true;
+    toast("This model file is damaged (" + s.damaged + "). Replies will be " +
+          "nonsense until you replace lito-chat.gguf — re-download it, or " +
+          "run tools/doctor.py to confirm.", "warn");
+  }
   if (s.loaded && s.stale && !state.staleWarned) {
     state.staleWarned = true;
     toast("This model file predates v1.2.6 — it may answer in word salad. " +

@@ -842,6 +842,74 @@ def the_corpus_teaches_sloppy_capitalisation():
 
 
 @test
+def a_damaged_model_file_announces_itself():
+    """A corrupt GGUF used to load in complete silence.
+
+    An interrupted download or a half-written copy keeps the header and
+    the vocab, so the file reports a healthy build string and loads
+    without a murmur - then answers "hello" with symbol soup, because a
+    single NaN poisons every matmul after it. Silence is the worst
+    possible response to that.
+    """
+    import numpy as _np
+    import shutil as _shutil
+    import tempfile as _tempfile
+    from src.llama_np import LlamaEngine
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    good = os.path.join(root, 'lito-chat.gguf')
+    if not os.path.exists(good):
+        print('    (no model present - skipping)')
+        return
+
+    engine = LlamaEngine(good)
+    assert engine.integrity == '', engine.integrity
+    ok, why = engine.self_check()
+    assert ok, f'the real model failed its own check: {why}'
+
+    # Corrupt a slice of the tensor region, leaving header and vocab
+    # intact - exactly what a truncated-then-resumed download looks like.
+    with _tempfile.TemporaryDirectory() as tmp:
+        bad_path = os.path.join(tmp, 'bad.gguf')
+        _shutil.copy(good, bad_path)
+        size = os.path.getsize(bad_path)
+        with open(bad_path, 'r+b') as fh:
+            fh.seek(int(size * 0.6))
+            fh.write(b'\xff\xff\xff\x7f' * 256)   # NaN/Inf bit patterns
+        bad = LlamaEngine(bad_path)
+        assert bad.integrity, 'corruption was not detected'
+        ok, why = bad.self_check()
+        assert not ok and why, 'self_check passed a corrupt model'
+        assert os.path.getsize(bad_path) == size, 'test corrupted the size'
+
+
+@test
+def doctor_tells_a_damaged_file_from_a_stale_one():
+    """The advice has to differ: retraining cannot fix a bad download."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, 'tools', 'doctor.py'), encoding='utf-8') as f:
+        src = f.read()
+    assert 'DAMAGED' in src
+    assert 'integrity' in src
+    assert 'Retraining will not help' in src
+    # control characters from a damaged model must not reach the report raw
+    assert '_printable' in src
+
+
+@test
+def server_reports_a_damaged_model_to_the_ui():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, 'server.py'), encoding='utf-8') as f:
+        server_src = f.read()
+    assert "'damaged'" in server_src, 'status() does not expose damage'
+    assert 'self_check' in server_src, 'server never runs the self-check'
+    with open(os.path.join(root, 'desktop', 'ui', 'app.js'),
+              encoding='utf-8') as f:
+        js = f.read()
+    assert 's.damaged' in js, 'the UI ignores a damaged model'
+
+
+@test
 def instruction_filter_drops_list_shaped_answers():
     """Long markdown-list answers are what a tiny model turns into
     word salad with bullet points, so they are filtered out."""
