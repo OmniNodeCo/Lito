@@ -47,8 +47,15 @@ English dictionary, and live web search.
   using its **own numpy inference engine** (`src/llama_np.py` — GGUF
   reader, KV-cache attention, RoPE, SwiGLU, sampling, ChatML chat, all
   from scratch), no ML frameworks involved; the very same file also runs
-  in llama.cpp, LM Studio or Ollama like any open-weight model. CI trains
-  the model for every release.
+  in llama.cpp, LM Studio or Ollama like any open-weight model. CI
+  continues training the model for every release, and never publishes one
+  that scores worse than the model it replaces.
+
+  **Running the GGUF yourself:** use the chat template. The file carries
+  `tokenizer.chat_template` (ChatML), and the model is trained only on
+  that format — a plain completion loader that skips it will produce
+  junk from a perfectly good model. In llama.cpp:
+  `llama-cli -m lito-chat.gguf -cnv --temp 0.3`.
 - **Natural conversation** — apologies ("sorry"), acknowledgements ("ok",
   "cool"), praise, "help" and other social cues get real conversational
   replies instead of canned non-answers
@@ -631,13 +638,28 @@ logits equivalence check.
 Two GitHub Actions workflows handle packaging and publishing:
 
 - **Build** (`.github/workflows/build.yml`) — on every push to main it runs
-  the tests, **trains a fresh `lito-chat.gguf` from scratch**, verifies it
-  loads and chats through the numpy engine, then builds per platform
+  the tests, **continues training `lito-chat.gguf`** from a cached
+  checkpoint (WSD schedule, so runs compound instead of restarting the
+  anneal), verifies it loads and chats through the numpy engine, **checks
+  the new model against the one it would replace and keeps the better of
+  the two**, then builds per platform
   (Windows, Linux, macOS Apple silicon): the frozen **`LitoEngine`**
   (Python + numpy + data + the GGUF model inside) and the **Go desktop
   app**, assembling the self-contained `LitoDesktop-*.zip` bundles plus
-  the engine-only zips the in-app setup downloads. It also keeps the
-  `latest-model` release up to date.
+  the engine-only zips the in-app setup downloads. It refreshes the
+  `latest-model` release only when the newly trained model actually won
+  the comparison.
+
+  That comparison exists because of a real failure: the workflow used to
+  train from scratch on a 90-minute budget, while the model committed to
+  the repo had accumulated several resumed runs (2,111 steps, val 1.9546).
+  Each build therefore published a model *weaker* than the one in git —
+  and the release is what people download. `tools/compare_models.py`
+  grades both and exits non-zero on a regression:
+
+  ```
+  python tools/compare_models.py --champion old.gguf --challenger new.gguf
+  ```
 - **Release** (`.github/workflows/release.yml`) — publishes a versioned
   release from a green build run of the exact commit being released,
   waiting for a concurrent build when needed. Trigger it from the Actions

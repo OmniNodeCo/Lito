@@ -45,6 +45,12 @@ jobs:
       # across builds; the tokenizer and token stream are cached on the
       # exact hash of the code that produces them, so any data change
       # rebuilds them.
+      # The model committed to the repo is the one every fresh clone
+      # talks to. Keep a copy before training overwrites lito-chat.gguf,
+      # so the new model can be made to prove it is actually better.
+      - name: Keep the current model as the champion
+        run: cp lito-chat.gguf champion.gguf
+
       - name: Cache training corpus
         uses: actions/cache@v4
         with:
@@ -62,14 +68,43 @@ jobs:
             checkpoints-big/tokens_core.bin
           key: tokens-v2-${{ hashFiles('train_big.py', 'chatdata.py', 'src/bpe.py') }}
 
-      # Time-budgeted training: the cosine schedule follows whichever is
-      # further along, steps or wall clock, so the run always finishes
-      # fully annealed no matter how fast the runner is.
-      - name: Train the GGUF chat model from scratch
+      # Training compounds across builds. Every run used to start from
+      # random init and get 90 minutes, which is less training than the
+      # model already committed to the repo had accumulated across
+      # several resumed runs - so CI published a model *worse* than the
+      # one in git, and that is what people downloaded.
+      #
+      # The checkpoint is now cached and resumed, and the schedule is
+      # WSD, whose stable phase can be extended indefinitely. Ten
+      # 90-minute builds are then one model with fifteen hours of
+      # training behind it rather than ten fresh half-trained ones.
+      # The key carries the run id so each build writes a new entry;
+      # restore-keys picks up the most recent one.
+      - name: Cache the training checkpoint (so runs compound)
+        uses: actions/cache@v4
+        with:
+          path: checkpoints-big/checkpoint.pt
+          key: ckpt-v1-${{ hashFiles('train_big.py', 'chatdata.py') }}-${{ github.run_id }}
+          restore-keys: |
+            ckpt-v1-${{ hashFiles('train_big.py', 'chatdata.py') }}-
+            ckpt-v1-
+
+      # Time-budgeted training: the schedule follows whichever is further
+      # along, steps or wall clock, so the run always ends cleanly no
+      # matter how fast the runner is.
+      - name: Train the GGUF chat model
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          python train_big.py --steps 4000 --max_minutes 90 \
+          RESUME=""
+          if [ -f checkpoints-big/checkpoint.pt ]; then
+            echo "resuming from a cached checkpoint - this run adds to it"
+            RESUME="--resume"
+          else
+            echo "no cached checkpoint - training from scratch"
+          fi
+          python train_big.py --steps 4000 --max_minutes 90 $RESUME \
+            --schedule wsd --decay_frac 0.15 \
             --d_model 256 --n_layers 6 \
             --n_heads 8 --n_ff 672 --ctx 512 --batch 12 --vocab_size 4096 \
             --optimizer muon --muon_lr 0.04 --model_dir checkpoints-big
@@ -91,6 +126,31 @@ jobs:
           print('chat smoke test reply:', repr(reply))
           assert engine._param_count > 1_000_000
           EOF
+
+      # The decisive gate. Training on a time budget is not monotonic -
+      # a slow runner, a bad seed or a shortened run can all land below
+      # the model being replaced. Publishing that makes every download
+      # worse than the model already in git, which is exactly backwards,
+      # and it is how a released model ends up answering "hello" with
+      # symbol soup. So the new model has to beat the old one, and when
+      # it does not, the old one is kept and shipped instead.
+      #
+      # This runs before the quality gates on purpose: the gates
+      # should grade the model that will actually ship, and a bad
+      # training run should cost us a stale release, not the whole
+      # build.
+      - name: Refuse to publish a worse model than the one in the repo
+        id: compare
+        run: |
+          if python tools/compare_models.py \
+               --champion champion.gguf --challenger lito-chat.gguf; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::The newly trained model is worse than the one"
+            echo "::warning::committed to the repo. Keeping the committed model."
+            cp champion.gguf lito-chat.gguf
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          fi
 
       # The gate that stops a release where "hello" comes back as word
       # salad: real prompts, graded answers.
@@ -128,7 +188,10 @@ jobs:
           retention-days: 30
 
       - name: Update latest-model release (On Main/Master)
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+        if: >-
+          (github.ref == 'refs/heads/main' ||
+           github.ref == 'refs/heads/master') &&
+          steps.compare.outputs.publish == 'true'
         uses: softprops/action-gh-release@v1
         with:
           tag_name: latest-model

@@ -910,6 +910,68 @@ def server_reports_a_damaged_model_to_the_ui():
 
 
 @test
+def ci_never_publishes_a_worse_model():
+    """CI trains on every push and publishes the result.
+
+    Training on a time budget is not monotonic, and the workflow used
+    to train *from scratch* every run - 90 minutes against a committed
+    model that had accumulated several resumed runs. So the published
+    release was routinely worse than the model already in git, which
+    is what people download.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, '.github', 'workflows', 'build.yml'),
+              encoding='utf-8') as fh:
+        wf = fh.read()
+
+    # the model being replaced is kept for comparison
+    assert 'champion.gguf' in wf, 'nothing preserves the current model'
+    assert 'compare_models.py' in wf, 'no regression comparison in CI'
+    # a losing challenger must not reach the release
+    assert "steps.compare.outputs.publish == 'true'" in wf, \
+        'the release step does not depend on the comparison'
+    # training must compound rather than restart
+    assert '--resume' in wf, 'CI still trains from scratch every run'
+    assert 'checkpoints-big/checkpoint.pt' in wf, \
+        'the checkpoint is not cached, so --resume can never fire'
+    # the comparison must run before the gates, so the gates grade what
+    # will actually ship
+    assert wf.index('compare_models.py') < wf.index('--through-brain'), \
+        'the comparison must precede the quality gates'
+
+
+@test
+def compare_models_detects_a_regression():
+    """The guard has to actually fire, not just exist."""
+    import shutil as _shutil
+    import subprocess as _subprocess
+    import tempfile as _tempfile
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    good = os.path.join(root, 'lito-chat.gguf')
+    if not os.path.exists(good):
+        print('    (no model present - skipping)')
+        return
+
+    with _tempfile.TemporaryDirectory() as tmp:
+        bad = os.path.join(tmp, 'bad.gguf')
+        _shutil.copy(good, bad)
+        size = os.path.getsize(bad)
+        with open(bad, 'r+b') as fh:
+            fh.seek(int(size * 0.5))
+            fh.write(b'\xff\xff\xff\x7f' * 512)
+
+        def compare(champion, challenger):
+            return _subprocess.run(
+                [sys.executable, os.path.join('tools', 'compare_models.py'),
+                 '--champion', champion, '--challenger', challenger],
+                cwd=root, capture_output=True, text=True).returncode
+
+        assert compare(good, bad) == 1, 'a broken challenger was accepted'
+        assert compare(good, good) == 0, 'an identical model was rejected'
+
+
+@test
 def instruction_filter_drops_list_shaped_answers():
     """Long markdown-list answers are what a tiny model turns into
     word salad with bullet points, so they are filtered out."""
