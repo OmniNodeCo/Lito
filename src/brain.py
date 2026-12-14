@@ -752,7 +752,14 @@ class AIBrain:
                 r"\bwell done\b",
                 r"\bi (?:like|love) (?:you|this|it|talking to you)\b",
                 r"you'?re (?:so |very |really )?(?:smart|clever|awesome|amazing|funny|cool|great|helpful|good)",
-                r"\bthat (?:was|is) (?:funny|hilarious|great|awesome|amazing)\b",
+                # "that was helpful" used to miss every pattern here and
+                # fall through to the knowledge base, which answered a
+                # compliment with "I understand your concern. Let me try
+                # to explain this in a clear and helpful way."
+                r"\bthat (?:was|is) (?:funny|hilarious|great|awesome|amazing|"
+                r"helpful|useful|perfect|brilliant)\b",
+                r"\bthat (?:really )?helped\b",
+                r"\b(?:perfect|brilliant|excellent)\b[.! ]*$",
                 r"\bimpressive\b",
             ]
             if any(re.search(p, text) for p in praise_patterns):
@@ -766,6 +773,17 @@ class AIBrain:
                 r"you suck",
                 r"you(?:'re| are) wrong\b",
                 r"you (?:don'?t|do not) know (?:anything|anything at all|nothing|what)",
+                # Verdicts on the last answer. Without these "that was
+                # wrong" fell through to the knowledge base, which
+                # matched the word "wrong" and replied with an article
+                # about ethics.
+                r"\bthat (?:was|is|'s) (?:not right|wrong|incorrect|useless|"
+                r"unhelpful|not helpful|nonsense)\b",
+                r"\bthat (?:did ?n'?t|does ?n'?t|did not|does not) "
+                r"(?:help|make sense)\b",
+                r"\b(?:that|this|it) makes? no sense\b",
+                r"\b(?:wrong|incorrect) answer\b",
+                r"\bnot (?:quite|right|correct)\b[.! ]*$",
             ]
             if any(re.search(p, text) for p in criticism_patterns):
                 return pick('criticism')

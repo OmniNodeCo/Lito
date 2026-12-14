@@ -1614,6 +1614,67 @@ def desktop_go_app_builds():
 # ----------------------------------------------------------------------
 # Runner
 # ----------------------------------------------------------------------
+# Reacting to the previous answer
+# ----------------------------------------------------------------------
+
+@test
+def praise_survives_coreference_resolution():
+    """"that was useful" is about the answer, not about the topic.
+
+    Coreference used to rewrite the pronoun: ask about France, say
+    "that was useful", and the resolver produced "france was useful",
+    which matches no small-talk pattern and fell through to a
+    knowledge-base lookup. The compliment came back as "I don't have
+    reliable local knowledge about that." Standalone it worked, so it
+    only broke in a real conversation.
+    """
+    from src.nlp import Analyzer
+    from src.dictionary import EnglishDictionary
+
+    analyzer = Analyzer(EnglishDictionary())
+    for phrase in ('that was useful', 'that was helpful', 'that helped',
+                   "that didn't help", 'that did not help',
+                   'that makes no sense', 'that was wrong',
+                   'thanks, that helped'):
+        resolved, used = analyzer._resolve_coreference(phrase, 'france')
+        assert not used, f'{phrase!r} was rewritten to {resolved!r}'
+        assert resolved == phrase, f'{phrase!r} -> {resolved!r}'
+
+    # genuine references must still resolve
+    resolved, used = analyzer._resolve_coreference('what does that mean',
+                                                   'france')
+    assert used and 'france' in resolved, resolved
+
+
+@test
+def reactions_to_the_last_answer_are_small_talk():
+    """Praise and criticism must not reach the knowledge base.
+
+    "that was wrong" used to match the word "wrong" in a philosophy
+    article and get answered with a paragraph about ethics.
+    """
+    import src.brain as brain_mod
+
+    brain = brain_mod.AIBrain()
+    brain.initialize()
+
+    praise = ('that was helpful', 'that helped', 'that was useful',
+              'perfect', 'that was great')
+    criticism = ('that was wrong', 'that did not help', 'not quite',
+                 'that makes no sense')
+
+    for phrase in praise + criticism:
+        clause = brain.analyzer.analyze(phrase).clauses[0]
+        reply = brain._match_small_talk(clause)
+        assert reply, f'{phrase!r} produced no small-talk reply'
+
+    # and praise must not be answered as if it were a complaint
+    clause = brain.analyzer.analyze('that was helpful').clauses[0]
+    reply = brain._match_small_talk(clause).lower()
+    assert 'wrong' not in reply and 'mistake' not in reply, reply
+
+
+# ----------------------------------------------------------------------
 
 def main():
     passed, failed = 0, 0
