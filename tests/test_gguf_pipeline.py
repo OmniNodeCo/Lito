@@ -13,6 +13,7 @@ Also compatible with pytest:
 """
 
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -711,8 +712,24 @@ def chat_core_teaches_greetings_and_identity():
         needle = f'<|im_start|>user\n{probe[1:-1]}<|im_end|>'
         assert needle in joined, probe
     assert 'lito' in joined
-    # every document is well formed ChatML with a non-empty answer
-    for doc in docs[:500]:
+
+    # A deliberate minority of documents carry no ChatML at all, so the
+    # model still answers when a loader ignores tokenizer.chat_template
+    # (see _plain_doc in chatdata.py). Everything else must be well
+    # formed ChatML with a non-empty answer.
+    chatml = [d for d in docs if '<|im_start|>' in d]
+    plain = [d for d in docs if '<|im_start|>' not in d]
+
+    share = len(plain) / len(docs)
+    assert 0.01 < share < 0.15, (
+        f'template-free share is {share:.0%}; it must stay a small '
+        'minority - ChatML is the format the engine and the gates use')
+    for doc in plain[:200]:
+        assert '<|im_end|>' not in doc, 'half-templated document'
+        user, _, reply = doc.partition('\n')
+        assert user.strip() and len(reply.strip()) > 2, repr(doc)
+
+    for doc in chatml[:500]:
         assert doc.count('<|im_start|>') == doc.count('<|im_end|>')
         assert doc.endswith('<|im_end|>')
         for turn in doc.split('<|im_start|>assistant\n')[1:]:
@@ -1128,6 +1145,175 @@ def gguf_carries_its_provenance():
 
 # ----------------------------------------------------------------------
 # Runner
+# ----------------------------------------------------------------------
+# Seeding a trainable checkpoint from the shipped GGUF
+# ----------------------------------------------------------------------
+
+@test
+def gguf_to_checkpoint_matches_the_trainers_config_schema():
+    """The seeder's config keys must equal the trainer's, exactly.
+
+    train_big.py refuses to --resume unless the checkpoint's config
+    dict compares equal to the one it just built. Equality, not a
+    subset: an extra key as reasonable as `n_kv_heads` is enough to
+    turn a warm start into "resume needs identical model settings",
+    and CI would fall back to training from noise on every cold cache.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    with open(os.path.join(root, 'train_big.py'), encoding='utf-8') as fh:
+        trainer = fh.read()
+    body = trainer.split('config = {', 1)[1].split('}', 1)[0]
+    expected = set(re.findall(r"'(\w+)':", body))
+
+    with open(os.path.join(root, 'tools', 'gguf_to_checkpoint.py'),
+              encoding='utf-8') as fh:
+        seeder = fh.read()
+    body = seeder.split('config = {', 1)[1].split('\n    }', 1)[0]
+    got = set(re.findall(r"'(\w+)':", body))
+
+    assert got == expected, (
+        f'seeder writes {sorted(got)}, trainer builds {sorted(expected)}; '
+        'resume compares these for equality')
+
+
+@test
+def gguf_to_checkpoint_round_trips_byte_identically():
+    """GGUF -> checkpoint -> GGUF must reproduce the weights exactly.
+
+    This is the property that makes warm-starting safe: if the
+    round-trip drifted, every cold-cache CI run would quietly ship a
+    slightly different model than the one that passed the gates.
+    """
+    import subprocess
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    model = os.path.join(root, 'lito-chat.gguf')
+    if not os.path.exists(model):
+        return                                   # nothing to check
+    try:
+        import torch                             # noqa: F401
+    except ImportError:
+        return                                   # trainer deps absent
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out = subprocess.run(
+            [sys.executable, os.path.join('tools', 'gguf_to_checkpoint.py'),
+             '--gguf', model, '--out', tmp, '--force'],
+            cwd=root, capture_output=True, text=True, timeout=600)
+        assert out.returncode == 0, f'seeding failed: {out.stderr[-400:]}'
+
+        trip = os.path.join(tmp, 'trip.gguf')
+        out = subprocess.run(
+            [sys.executable, 'export_gguf.py', '--model_dir', tmp,
+             '--out', trip],
+            cwd=root, capture_output=True, text=True, timeout=600)
+        assert out.returncode == 0, f'export failed: {out.stderr[-400:]}'
+
+        # NOTE: this module defines a local read_gguf() helper that
+        # returns a dict. The real parser returns (meta, tensors).
+        sys.path.insert(0, root)
+        from src.gguf import read_gguf as parse_gguf
+
+        original, rebuilt = parse_gguf(model)[1], parse_gguf(trip)[1]
+        assert set(original) == set(rebuilt), 'tensor names changed'
+        for name, before in original.items():
+            assert np.array_equal(before, rebuilt[name]), \
+                f'{name} changed across the round trip'
+
+
+@test
+def gguf_to_checkpoint_keeps_the_head_tied():
+    """embed.weight and head.weight must share storage, not be copies.
+
+    The trainer ties them. A copy loads without complaint and then
+    trains two independent matrices - a different model than the one
+    whose name is on the file.
+    """
+    try:
+        import torch
+    except ImportError:
+        return
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    model = os.path.join(root, 'lito-chat.gguf')
+    if not os.path.exists(model):
+        return
+
+    sys.path.insert(0, root)
+    from tools.gguf_to_checkpoint import build_state_dict
+    from src.gguf import read_gguf
+
+    _meta, tensors = read_gguf(model)
+    n_layers = len({k.split('.')[1] for k in tensors if k.startswith('blk.')})
+    state = build_state_dict(tensors, n_layers)
+
+    assert 'head.weight' in state, 'the trainer requires a head.weight key'
+    assert state['head.weight'].data_ptr() == state['embed.weight'].data_ptr(), \
+        'head and embedding must be the same tensor, not a copy'
+
+
+@test
+def ci_seeds_from_the_committed_model_on_a_cold_cache():
+    """A cache miss must not restart training from random weights."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, '.github', 'workflows', 'build.yml'),
+              encoding='utf-8') as fh:
+        wf = fh.read()
+
+    assert 'gguf_to_checkpoint.py' in wf, \
+        'a cold cache still begins from noise'
+    # match the invocation, not the cache keys that also name the file
+    assert wf.index('gguf_to_checkpoint.py') < wf.index('python train_big.py'), \
+        'the checkpoint must be seeded before training reads it'
+
+
+# ----------------------------------------------------------------------
+# The interview step
+# ----------------------------------------------------------------------
+
+@test
+def ci_shows_what_the_model_answers():
+    """The build page must show real answers, not only a score.
+
+    A pass/fail percentage cannot distinguish "the model is broken"
+    from "you skipped the chat template", which is the single most
+    common way this project gets reported as broken.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, '.github', 'workflows', 'build.yml'),
+              encoding='utf-8') as fh:
+        wf = fh.read()
+
+    assert 'interview.py' in wf, 'CI never shows a transcript'
+    assert '--markdown' in wf, \
+        'the transcript is not written to the build summary'
+    # it must run against the model that will ship, i.e. after export
+    assert wf.index('export_gguf.py') < wf.index('interview.py'), \
+        'the interview must run on the exported model'
+
+
+@test
+def interview_reports_but_never_gates():
+    """interview.py must not fail a build; chat_eval.py is the gate.
+
+    Mixing the two would mean a wording change in a sample answer
+    could block a release, and the scored gate already exists.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, 'tools', 'interview.py'),
+              encoding='utf-8') as fh:
+        src = fh.read()
+
+    # the only permitted non-zero exit is "the model would not load"
+    bad = [line.strip() for line in src.splitlines()
+           if 'sys.exit(' in line and 'sys.exit(0)' not in line
+           and 'def ' not in line]
+    for line in bad:
+        assert 'load' in line.lower() or 'SystemExit' in line, \
+            f'interview.py can fail a build: {line}'
+
+
 # ----------------------------------------------------------------------
 
 def main():

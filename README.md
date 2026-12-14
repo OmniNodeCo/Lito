@@ -453,6 +453,23 @@ Models that do not state their provenance are also ranked *below* ones
 that do, so a leftover download can no longer shadow a good model just
 by sitting in a higher-priority folder.
 
+**Second possibility: you skipped the chat template.** The model is
+trained on ChatML and the GGUF carries `tokenizer.chat_template`, but
+a plain completion run ignores it, and then a bare `hello` is just a
+word to continue rather than a greeting to answer:
+
+```bash
+llama-cli -m lito-chat.gguf -p "hello"            # -> "?"      (wrong)
+llama-cli -m lito-chat.gguf -cnv --temp 0.3       # -> a reply  (right)
+```
+
+Both the `-p` output and the `-cnv` output come from the *same healthy
+file*. Lito's own engine (`python main.py`) always applies the
+template, so this only bites when you drive the GGUF yourself. The
+training corpus now includes a small template-free share so the bare
+case degrades into something sensible instead of punctuation, but
+`-cnv` is still the supported way to run it.
+
 ### "Which model is answering me?" (`tools/doctor.py`)
 
 Nonsense out of a chat model is nearly always the *wrong file*, not a
@@ -660,6 +677,27 @@ Two GitHub Actions workflows handle packaging and publishing:
   ```
   python tools/compare_models.py --champion old.gguf --challenger new.gguf
   ```
+
+  Two more things make the build honest. Training now **compounds**: the
+  checkpoint is cached between runs, and on a cold cache
+  `tools/gguf_to_checkpoint.py` rebuilds a trainable checkpoint (and the
+  matching vocabulary) straight out of the committed GGUF, so a cache
+  miss resumes from 2,111 steps instead of restarting from noise. The
+  round trip is exact — exporting a seeded checkpoint reproduces the
+  original tensors byte for byte, which a test enforces.
+
+  And every build **prints what the model actually says**:
+
+  ```
+  python tools/interview.py --raw --markdown
+  ```
+
+  A score tells you a model is 90%; a transcript tells you *how* it is
+  wrong. The step writes a real Q&A session to the run's job summary —
+  greetings, identity, facts, sloppy typing, a story, and questions it
+  should refuse — so a regression is visible at a glance instead of
+  being a number that moved. It never fails a build; `chat_eval.py` is
+  the gate.
 - **Release** (`.github/workflows/release.yml`) — publishes a versioned
   release from a green build run of the exact commit being released,
   waiting for a concurrent build when needed. Trigger it from the Actions
@@ -688,7 +726,11 @@ data/                 offline dictionary data (see data/README.md); the
                       GGUF training corpus is fetched into data/bigcorpus/
 checkpoints-big/      training output (created by train_big.py)
 tools/                dictionary build scripts, chat_eval.py (release
-                      quality gate), bench_speed.py (throughput numbers)
+                      quality gate), compare_models.py (anti-regression),
+                      interview.py (prints what the model answers),
+                      gguf_to_checkpoint.py (GGUF -> trainable checkpoint),
+                      doctor.py (which model is answering?),
+                      bench_speed.py (throughput numbers)
 tests/                feature tests (test_features.py, test_gguf_pipeline.py)
 build.py, build.yml   PyInstaller packaging config
 .github/workflows/    CI: build.yml (train + package + Go desktop), release.yml (publish)

@@ -217,14 +217,32 @@ INTENTS = [
      ['No need to apologise at all!', 'No worries - it happens.',
       'That is perfectly fine. What would you like to do next?']),
 
+    # Praise and criticism look alike to a tiny model - both are short
+    # verdicts on the previous answer - and it used to read "that was
+    # helpful" as a complaint and apologise for being wrong. Weight 2
+    # and plenty of phrasings, so the difference is actually learned.
     (['you are smart', "you're clever", 'good job', 'nice answer',
-      'well done', 'you are funny', 'i like you', 'you are helpful'],
+      'well done', 'you are funny', 'i like you', 'you are helpful',
+      'that was helpful', "that's helpful", 'that helped',
+      'that helped a lot', 'thanks that helped', 'very helpful',
+      'that was useful', "that's useful", 'that was great',
+      "that's great", 'great answer', 'great job', 'nice one',
+      'perfect', 'perfect thanks', 'exactly', "that's right",
+      'correct', "that's correct", 'awesome', 'brilliant', 'excellent',
+      'good answer', 'nice work', 'well said', 'you are doing great',
+      'you are the best', 'clever answer', 'love it', 'cool thanks'],
      ['Thank you, that is kind of you to say!',
       'Thanks! I am only small, so that means a lot.',
-      'Thank you! I enjoy talking with you too.']),
+      'Thank you! I enjoy talking with you too.',
+      'Glad it helped! Anything else you would like to know?',
+      'Happy to help. What else can I do for you?',
+      'Thanks! Ask me anything else you like.'], 2),
 
     (['you are wrong', "that's wrong", 'that is not right', 'that makes '
-      'no sense', 'you made a mistake'],
+      'no sense', 'you made a mistake', 'that was wrong',
+      "that's not helpful", 'that did not help', 'that was useless',
+      'wrong answer', 'that is incorrect', 'nope', 'not quite',
+      "that's not it", 'you misunderstood'],
      ['You may well be right - I am a small model and I do get things wrong. '
       'Thank you for correcting me.',
       'Sorry about that. Could you tell me the right answer, or ask me in a '
@@ -276,6 +294,23 @@ INTENTS = [
      ['I am offline and my knowledge is fixed from training, so I do not '
       'know anything about today.',
       'I cannot look things up, so I would only be guessing. Sorry!']),
+
+    # Questions about the user personally. A model with no memory and no
+    # senses cannot answer these, and the failure mode is not a wrong
+    # fact - it is confident invention, or reciting its own system
+    # prompt back at you. Both are worse than "I don't know".
+    (['what did i eat yesterday', 'what did i do yesterday',
+      'what is my name', 'where do i live', 'how old am i',
+      'what did i say earlier', 'do you remember me',
+      'what is my favourite colour', 'what is my favorite food',
+      'where am i', 'what am i wearing', 'what did i tell you before',
+      'who am i', 'what is my job', 'when is my birthday'],
+     ['I have no memory of you between messages, so I genuinely do not '
+      'know. You could tell me and I will use it for this chat.',
+      'I cannot know that - I have no memory of earlier conversations '
+      'and no way to see you.',
+      'That is about you, and I have no way to know it. Tell me and I '
+      'will remember it while we talk.']),
 
     (['search the web for me', 'google it', 'look it up online'],
      ['I cannot browse the internet myself. I can only answer from what I '
@@ -464,8 +499,16 @@ def _number_qa(rng):
     # means each one is seen about twice as often in training.
     for a in range(0, 13):
         for b in range(0, 13):
-            qa.append((rng.choice(add_forms).format(a=a, b=b),
-                       f'{a} plus {b} is {a + b}.'))
+            if a <= 5 and b <= 5:
+                # "what is 2 plus 3" is the sum people actually test a
+                # model with, and one sampled phrasing per pair was not
+                # enough - it answered 6. Teach these in every form.
+                for form in add_forms:
+                    qa.append((form.format(a=a, b=b),
+                               f'{a} plus {b} is {a + b}.'))
+            else:
+                qa.append((rng.choice(add_forms).format(a=a, b=b),
+                           f'{a} plus {b} is {a + b}.'))
             if a >= b:
                 qa.append((rng.choice(sub_forms).format(a=a, b=b),
                            f'{a} minus {b} is {a - b}.'))
@@ -509,6 +552,26 @@ def _knowledge_qa(rng):
                    if not word.startswith(('a', 'e', 'i', 'o', 'u'))
                    else f'Here is one: "He felt {word} all day."'))
     return qa
+
+
+def _plain_doc(user, reply):
+    """One exchange with no ChatML markers at all.
+
+    Lito's GGUF carries `tokenizer.chat_template`, and every mainstream
+    loader applies it. Some do not, and a plain completion loader then
+    feeds the model a bare "hello" - which a ChatML-only model
+    completes as a sentence fragment ("hello" -> "?") rather than
+    answering. That looks exactly like a broken model to anyone who
+    does not know about chat templates.
+
+    A small share of template-free exchanges fixes it: the model learns
+    that a bare greeting on its own line is followed by a reply, so it
+    degrades into something sensible instead of gibberish. The ChatML
+    form still dominates the corpus by an order of magnitude, and the
+    release gate measures the ChatML path, so this cannot quietly
+    replace the format we actually use.
+    """
+    return f'{user}\n{reply}\n'
 
 
 def _recase(text, rng):
@@ -572,6 +635,11 @@ CONTRASTS = [
      ['who are you', 'what are you?']),
     (['thanks', 'thank you'],
      ['bye', 'goodbye']),
+    # praise vs criticism: both are two-word verdicts on the last answer
+    (['that was helpful', 'that helped', "that's useful"],
+     ["that's not helpful", 'that did not help', 'that was wrong']),
+    (['good job', 'nice answer', 'perfect'],
+     ['wrong answer', 'that is incorrect', 'not quite']),
 ]
 
 
@@ -641,6 +709,19 @@ def build_chat_core(rng=None, repeat=3):
 
     # 4. look-alike prompts, taught against each other
     docs.extend(_contrast_docs(rng, index))
+
+    # 5. a small template-free share, so the file still behaves when a
+    #    loader ignores tokenizer.chat_template (see _plain_doc)
+    basics = []
+    for entry in INTENTS[:12]:          # greetings, identity, small talk
+        users, replies, _weight = _intent(entry)
+        for user in users:
+            basics.append((user, rng.choice(replies)))
+    rng.shuffle(basics)
+    for user, reply in basics:
+        docs.append(_plain_doc(user, reply))
+        if rng.random() < 0.4:
+            docs.append(_plain_doc(_recase(user, rng), reply))
 
     rng.shuffle(docs)
     return docs

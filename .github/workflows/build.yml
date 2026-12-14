@@ -58,6 +58,10 @@ jobs:
           key: bigcorpus-v2-${{ hashFiles('train_big.py') }}
           restore-keys: bigcorpus-v2-
 
+      # NOTE: the tokenizer cache is restored before seeding, and the
+      # seeder writes bpe_tokenizer.json from the GGUF's own vocab.
+      # That ordering matters: resuming trained weights against a
+      # freshly built vocab would be noise, not a warm start.
       - name: Cache tokenizer and token stream
         uses: actions/cache@v4
         with:
@@ -92,16 +96,30 @@ jobs:
       # Time-budgeted training: the schedule follows whichever is further
       # along, steps or wall clock, so the run always ends cleanly no
       # matter how fast the runner is.
+      # Cold cache? Start from the model committed to the repo rather
+      # than from random weights. checkpoint.pt is a build artifact that
+      # never survives a fresh clone, so without this every cache miss
+      # threw away 2,111 steps of training and began again at noise.
+      # The GGUF has the weights and the vocab, so it can seed both.
+      - name: Seed the checkpoint from the committed model (cold cache)
+        run: |
+          if [ -f checkpoints-big/checkpoint.pt ]; then
+            echo "cached checkpoint found - continuing from it"
+          else
+            echo "no cached checkpoint - seeding from lito-chat.gguf"
+            python tools/gguf_to_checkpoint.py --out checkpoints-big
+          fi
+
       - name: Train the GGUF chat model
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           RESUME=""
           if [ -f checkpoints-big/checkpoint.pt ]; then
-            echo "resuming from a cached checkpoint - this run adds to it"
+            echo "resuming - this run adds to the existing model"
             RESUME="--resume"
           else
-            echo "no cached checkpoint - training from scratch"
+            echo "no checkpoint at all - training from scratch"
           fi
           python train_big.py --steps 4000 --max_minutes 90 $RESUME \
             --schedule wsd --decay_frac 0.15 \
@@ -168,6 +186,16 @@ jobs:
         run: >-
           python tools/chat_eval.py --temperature 0.0 --through-brain
           --min-score 0.9 -v
+
+      # Ask the model real questions and print what it actually says.
+      # The gates above give a number; this gives a transcript, written
+      # to the build summary so every run page shows the model saying
+      # hello, answering facts, telling a story - and shows the same
+      # questions typed sloppily, and the same questions with the chat
+      # template skipped, because both of those are how a working model
+      # gets mistaken for a broken one.
+      - name: Interview the model (see what it actually answers)
+        run: python tools/interview.py --raw --markdown
 
       - name: Test chat inference through the brain
         run: |
