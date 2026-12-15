@@ -75,18 +75,30 @@ async function refreshStatus() {
   $("model-chip-text").textContent =
     s.model ? `${s.model} · ${s.loaded ? s.params.toLocaleString() + " params" : "knowledge base"}` : "no model";
   const dot = $("model-dot");
-  dot.className = "dot " + (s.loaded ? (s.stale ? "warn" : "on") : s.loading ? "loading" : "");
+  dot.className =
+    "dot " + (s.loaded ? (s.stale || s.damaged ? "warn" : "on") : s.loading ? "loading" : "");
   // Hovering the chip says exactly which build is answering you, so
   // "why is it talking nonsense?" is one tooltip away from an answer.
   $("model-chip").title = s.build || (s.loaded ? "" : "no model loaded");
   $("foot-status").textContent = s.loading
     ? "loading model…"
     : s.loaded
-      ? (s.stale
-          ? "⚠ old model build — run tools/doctor.py"
-          : `model ready · ${s.params.toLocaleString()} params`)
+      ? (s.damaged
+          ? "⚠ model file damaged — replies will be nonsense"
+          : s.stale
+            ? "⚠ old model build — run tools/doctor.py"
+            : `model ready · ${s.params.toLocaleString()} params`)
       : "knowledge base only (download a model)";
   $("foot-status").title = s.build || "";
+  // A damaged file is worse than a stale one: it loads, reports a
+  // healthy build string, and then answers "hello" with symbol soup.
+  // Say so loudly and say what to do about it.
+  if (s.loaded && s.damaged && !state.damageWarned) {
+    state.damageWarned = true;
+    toast("This model file is damaged (" + s.damaged + "). Replies will be " +
+          "nonsense until you replace lito-chat.gguf — re-download it, or " +
+          "run tools/doctor.py to confirm.", "warn");
+  }
   if (s.loaded && s.stale && !state.staleWarned) {
     state.staleWarned = true;
     toast("This model file predates v1.2.6 — it may answer in word salad. " +
@@ -333,7 +345,19 @@ function clearEmptyState() {
   if (empty) empty.remove();
 }
 
-function appendMsg(role, text, meta) {
+// Which brain answered. Lito is not one model: a reply can come from the
+// neural net, the dictionary, the knowledge base, an extension or the
+// web, and knowing which one turns a wrong answer into a fixable bug.
+function sourceChip(source) {
+  if (!source) return null;
+  const chip = document.createElement("span");
+  chip.className = "source-chip source-" + source.replace(/[^a-z0-9]+/gi, "-").toLowerCase();
+  chip.textContent = source;
+  chip.title = "answered by Lito's " + source;
+  return chip;
+}
+
+function appendMsg(role, text, meta, source) {
   clearEmptyState();
   const chat = $("chat");
   const msg = document.createElement("div");
@@ -346,6 +370,9 @@ function appendMsg(role, text, meta) {
   const bubble = document.createElement("div");
   bubble.className = "bubble";
   bubble.textContent = text;
+
+  const chip = role === "lito" ? sourceChip(source) : null;
+  if (chip) bubble.appendChild(chip);
 
   msg.append(avatar, bubble);
   if (meta) {
@@ -403,7 +430,7 @@ async function send() {
   try {
     const r = await post("/api/chat", { message: text });
     hideTyping();
-    appendMsg("lito", r.response || "(no response)");
+    appendMsg("lito", r.response || "(no response)", null, r.source);
   } catch (e) {
     hideTyping();
     appendMsg("lito", "(connection error — is the backend still running?)");

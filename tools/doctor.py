@@ -83,6 +83,7 @@ def check(path, verbose=True):
     engine = LlamaEngine(path)
     summary = engine.build_summary()
     stale = not engine.train_info
+    damage = getattr(engine, 'integrity', '')
 
     rows, good = [], 0
     for prompt in FIRST_CONTACT:
@@ -102,6 +103,12 @@ def check(path, verbose=True):
 
     if verbose:
         print(f'  build : {summary}')
+        if damage:
+            print(f'  DAMAGED: {damage}')
+            print('           This file is corrupt, not merely old - one '
+                  'NaN poisons every')
+            print('           matmul after it, which is why the replies '
+                  'are symbol soup.')
         if stale:
             print('  WARNING: no provenance in this file. It was exported '
                   'before v1.2.6,')
@@ -110,12 +117,19 @@ def check(path, verbose=True):
         print()
         for prompt, reply, ok, why in rows:
             mark = 'ok  ' if ok else 'BAD '
-            print(f'  {mark} {prompt:<14} -> {reply[:96]}')
+            print(f'  {mark} {prompt:<14} -> {_printable(reply)[:96]}')
             if not ok:
                 print(f'       {"":<14}    ({why})')
         print()
 
-    return summary, stale, good, len(rows)
+    return summary, stale, good, len(rows), damage
+
+
+def _printable(text):
+    """A damaged model emits NUL and other control bytes; printing them
+    raw turns this report into something `grep` calls a binary file."""
+    return ''.join(c if (c.isprintable() or c == ' ') else
+                   f'\\x{ord(c):02x}' for c in (text or ''))
 
 
 def main(argv=None):
@@ -150,7 +164,7 @@ def main(argv=None):
         print()
         print(f'interviewing {os.path.basename(candidates[0])}:')
 
-    summary, stale, good, total = check(candidates[0], verbose=talk)
+    summary, stale, good, total, damage = check(candidates[0], verbose=talk)
     healthy = good == total and not stale
 
     if talk:
@@ -177,6 +191,13 @@ def main(argv=None):
                       '# or: git pull')
                 print('      python tools/doctor.py')
                 print()
+            elif damage:
+                print('  This file is DAMAGED - most likely an interrupted '
+                      'download or a')
+                print('  half-written copy. Retraining will not help; '
+                      'replace the file:')
+                print('      git -C <repo> checkout lito-chat.gguf')
+                print('  then re-run this doctor to confirm.')
             elif stale:
                 print('  This file predates v1.2.6 and does not say how it '
                       'was built.')

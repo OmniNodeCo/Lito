@@ -13,6 +13,7 @@ Also compatible with pytest:
 """
 
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -711,8 +712,24 @@ def chat_core_teaches_greetings_and_identity():
         needle = f'<|im_start|>user\n{probe[1:-1]}<|im_end|>'
         assert needle in joined, probe
     assert 'lito' in joined
-    # every document is well formed ChatML with a non-empty answer
-    for doc in docs[:500]:
+
+    # A deliberate minority of documents carry no ChatML at all, so the
+    # model still answers when a loader ignores tokenizer.chat_template
+    # (see _plain_doc in chatdata.py). Everything else must be well
+    # formed ChatML with a non-empty answer.
+    chatml = [d for d in docs if '<|im_start|>' in d]
+    plain = [d for d in docs if '<|im_start|>' not in d]
+
+    share = len(plain) / len(docs)
+    assert 0.01 < share < 0.15, (
+        f'template-free share is {share:.0%}; it must stay a small '
+        'minority - ChatML is the format the engine and the gates use')
+    for doc in plain[:200]:
+        assert '<|im_end|>' not in doc, 'half-templated document'
+        user, _, reply = doc.partition('\n')
+        assert user.strip() and len(reply.strip()) > 2, repr(doc)
+
+    for doc in chatml[:500]:
         assert doc.count('<|im_start|>') == doc.count('<|im_end|>')
         assert doc.endswith('<|im_end|>')
         for turn in doc.split('<|im_start|>assistant\n')[1:]:
@@ -799,6 +816,176 @@ def every_capital_is_taught_in_every_phrasing():
     assert len(set(asked)) == len(asked), 'phrasings should all differ'
     answers = {a for u, a in qa if a.startswith('The capital of')}
     assert len(answers) == len(CAPITALS), (len(answers), len(CAPITALS))
+
+
+@test
+def the_corpus_teaches_sloppy_capitalisation():
+    """Nobody holds shift for a chat window.
+
+    Trained only on properly written prompts, the model became
+    case-brittle in a way that was easy to measure and embarrassing to
+    read: "How many days are in a week?" answered "There are seven days
+    in a week", while "how many days are in a week?" answered "I'm
+    good, thanks!", and a lower-case "france" produced "The capital of
+    India is New Delhi." So the corpus now shows the same questions
+    typed the way people type them.
+    """
+    import random as _random
+    import re as _re
+    from chatdata import build_chat_core, _recase
+
+    docs = build_chat_core(_random.Random(0))
+    joined = '\n'.join(docs)
+
+    # the user side must include lower-case proper nouns
+    assert _re.search(r'capital of (?:france|japan|peru|italy|spain)\b',
+                      joined), 'no lower-case country in any user turn'
+
+    # replies stay properly written - we only want generated text clean
+    for doc in docs:
+        for reply in _re.findall(
+                r'<\|im_start\|>assistant\n(.*?)<\|im_end\|>', doc,
+                _re.S):
+            letters = [c for c in reply if c.isalpha()]
+            if len(letters) > 12:
+                assert not all(c.isupper() for c in letters), reply
+                assert reply.strip()[:1] == reply.strip()[:1].upper(), reply
+
+    # _recase only ever varies case and the trailing question mark
+    rng = _random.Random(7)
+    for _ in range(200):
+        out = _recase('What is the capital of France?', rng)
+        assert out.lower().rstrip('?') == 'what is the capital of france'
+
+
+@test
+def a_damaged_model_file_announces_itself():
+    """A corrupt GGUF used to load in complete silence.
+
+    An interrupted download or a half-written copy keeps the header and
+    the vocab, so the file reports a healthy build string and loads
+    without a murmur - then answers "hello" with symbol soup, because a
+    single NaN poisons every matmul after it. Silence is the worst
+    possible response to that.
+    """
+    import numpy as _np
+    import shutil as _shutil
+    import tempfile as _tempfile
+    from src.llama_np import LlamaEngine
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    good = os.path.join(root, 'lito-chat.gguf')
+    if not os.path.exists(good):
+        print('    (no model present - skipping)')
+        return
+
+    engine = LlamaEngine(good)
+    assert engine.integrity == '', engine.integrity
+    ok, why = engine.self_check()
+    assert ok, f'the real model failed its own check: {why}'
+
+    # Corrupt a slice of the tensor region, leaving header and vocab
+    # intact - exactly what a truncated-then-resumed download looks like.
+    with _tempfile.TemporaryDirectory() as tmp:
+        bad_path = os.path.join(tmp, 'bad.gguf')
+        _shutil.copy(good, bad_path)
+        size = os.path.getsize(bad_path)
+        with open(bad_path, 'r+b') as fh:
+            fh.seek(int(size * 0.6))
+            fh.write(b'\xff\xff\xff\x7f' * 256)   # NaN/Inf bit patterns
+        bad = LlamaEngine(bad_path)
+        assert bad.integrity, 'corruption was not detected'
+        ok, why = bad.self_check()
+        assert not ok and why, 'self_check passed a corrupt model'
+        assert os.path.getsize(bad_path) == size, 'test corrupted the size'
+
+
+@test
+def doctor_tells_a_damaged_file_from_a_stale_one():
+    """The advice has to differ: retraining cannot fix a bad download."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, 'tools', 'doctor.py'), encoding='utf-8') as f:
+        src = f.read()
+    assert 'DAMAGED' in src
+    assert 'integrity' in src
+    assert 'Retraining will not help' in src
+    # control characters from a damaged model must not reach the report raw
+    assert '_printable' in src
+
+
+@test
+def server_reports_a_damaged_model_to_the_ui():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, 'server.py'), encoding='utf-8') as f:
+        server_src = f.read()
+    assert "'damaged'" in server_src, 'status() does not expose damage'
+    assert 'self_check' in server_src, 'server never runs the self-check'
+    with open(os.path.join(root, 'desktop', 'ui', 'app.js'),
+              encoding='utf-8') as f:
+        js = f.read()
+    assert 's.damaged' in js, 'the UI ignores a damaged model'
+
+
+@test
+def ci_never_publishes_a_worse_model():
+    """CI trains on every push and publishes the result.
+
+    Training on a time budget is not monotonic, and the workflow used
+    to train *from scratch* every run - 90 minutes against a committed
+    model that had accumulated several resumed runs. So the published
+    release was routinely worse than the model already in git, which
+    is what people download.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, '.github', 'workflows', 'build.yml'),
+              encoding='utf-8') as fh:
+        wf = fh.read()
+
+    # the model being replaced is kept for comparison
+    assert 'champion.gguf' in wf, 'nothing preserves the current model'
+    assert 'compare_models.py' in wf, 'no regression comparison in CI'
+    # a losing challenger must not reach the release
+    assert "steps.compare.outputs.publish == 'true'" in wf, \
+        'the release step does not depend on the comparison'
+    # training must compound rather than restart
+    assert '--resume' in wf, 'CI still trains from scratch every run'
+    assert 'checkpoints-big/checkpoint.pt' in wf, \
+        'the checkpoint is not cached, so --resume can never fire'
+    # the comparison must run before the gates, so the gates grade what
+    # will actually ship
+    assert wf.index('compare_models.py') < wf.index('--through-brain'), \
+        'the comparison must precede the quality gates'
+
+
+@test
+def compare_models_detects_a_regression():
+    """The guard has to actually fire, not just exist."""
+    import shutil as _shutil
+    import subprocess as _subprocess
+    import tempfile as _tempfile
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    good = os.path.join(root, 'lito-chat.gguf')
+    if not os.path.exists(good):
+        print('    (no model present - skipping)')
+        return
+
+    with _tempfile.TemporaryDirectory() as tmp:
+        bad = os.path.join(tmp, 'bad.gguf')
+        _shutil.copy(good, bad)
+        size = os.path.getsize(bad)
+        with open(bad, 'r+b') as fh:
+            fh.seek(int(size * 0.5))
+            fh.write(b'\xff\xff\xff\x7f' * 512)
+
+        def compare(champion, challenger):
+            return _subprocess.run(
+                [sys.executable, os.path.join('tools', 'compare_models.py'),
+                 '--champion', champion, '--challenger', challenger],
+                cwd=root, capture_output=True, text=True).returncode
+
+        assert compare(good, bad) == 1, 'a broken challenger was accepted'
+        assert compare(good, good) == 0, 'an identical model was rejected'
 
 
 @test
@@ -958,6 +1145,279 @@ def gguf_carries_its_provenance():
 
 # ----------------------------------------------------------------------
 # Runner
+# ----------------------------------------------------------------------
+# Seeding a trainable checkpoint from the shipped GGUF
+# ----------------------------------------------------------------------
+
+@test
+def gguf_to_checkpoint_matches_the_trainers_config_schema():
+    """The seeder's config keys must equal the trainer's, exactly.
+
+    train_big.py refuses to --resume unless the checkpoint's config
+    dict compares equal to the one it just built. Equality, not a
+    subset: an extra key as reasonable as `n_kv_heads` is enough to
+    turn a warm start into "resume needs identical model settings",
+    and CI would fall back to training from noise on every cold cache.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    with open(os.path.join(root, 'train_big.py'), encoding='utf-8') as fh:
+        trainer = fh.read()
+    body = trainer.split('config = {', 1)[1].split('}', 1)[0]
+    expected = set(re.findall(r"'(\w+)':", body))
+
+    with open(os.path.join(root, 'tools', 'gguf_to_checkpoint.py'),
+              encoding='utf-8') as fh:
+        seeder = fh.read()
+    body = seeder.split('config = {', 1)[1].split('\n    }', 1)[0]
+    got = set(re.findall(r"'(\w+)':", body))
+
+    assert got == expected, (
+        f'seeder writes {sorted(got)}, trainer builds {sorted(expected)}; '
+        'resume compares these for equality')
+
+
+@test
+def gguf_to_checkpoint_round_trips_byte_identically():
+    """GGUF -> checkpoint -> GGUF must reproduce the weights exactly.
+
+    This is the property that makes warm-starting safe: if the
+    round-trip drifted, every cold-cache CI run would quietly ship a
+    slightly different model than the one that passed the gates.
+    """
+    import subprocess
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    model = os.path.join(root, 'lito-chat.gguf')
+    if not os.path.exists(model):
+        return                                   # nothing to check
+    try:
+        import torch                             # noqa: F401
+    except ImportError:
+        return                                   # trainer deps absent
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out = subprocess.run(
+            [sys.executable, os.path.join('tools', 'gguf_to_checkpoint.py'),
+             '--gguf', model, '--out', tmp, '--force'],
+            cwd=root, capture_output=True, text=True, timeout=600)
+        assert out.returncode == 0, f'seeding failed: {out.stderr[-400:]}'
+
+        trip = os.path.join(tmp, 'trip.gguf')
+        out = subprocess.run(
+            [sys.executable, 'export_gguf.py', '--model_dir', tmp,
+             '--out', trip],
+            cwd=root, capture_output=True, text=True, timeout=600)
+        assert out.returncode == 0, f'export failed: {out.stderr[-400:]}'
+
+        # NOTE: this module defines a local read_gguf() helper that
+        # returns a dict. The real parser returns (meta, tensors).
+        sys.path.insert(0, root)
+        from src.gguf import read_gguf as parse_gguf
+
+        original, rebuilt = parse_gguf(model)[1], parse_gguf(trip)[1]
+        assert set(original) == set(rebuilt), 'tensor names changed'
+        for name, before in original.items():
+            assert np.array_equal(before, rebuilt[name]), \
+                f'{name} changed across the round trip'
+
+
+@test
+def gguf_to_checkpoint_keeps_the_head_tied():
+    """embed.weight and head.weight must share storage, not be copies.
+
+    The trainer ties them. A copy loads without complaint and then
+    trains two independent matrices - a different model than the one
+    whose name is on the file.
+    """
+    try:
+        import torch
+    except ImportError:
+        return
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    model = os.path.join(root, 'lito-chat.gguf')
+    if not os.path.exists(model):
+        return
+
+    sys.path.insert(0, root)
+    from tools.gguf_to_checkpoint import build_state_dict
+    from src.gguf import read_gguf
+
+    _meta, tensors = read_gguf(model)
+    n_layers = len({k.split('.')[1] for k in tensors if k.startswith('blk.')})
+    state = build_state_dict(tensors, n_layers)
+
+    assert 'head.weight' in state, 'the trainer requires a head.weight key'
+    assert state['head.weight'].data_ptr() == state['embed.weight'].data_ptr(), \
+        'head and embedding must be the same tensor, not a copy'
+
+
+@test
+def ci_seeds_from_the_committed_model_on_a_cold_cache():
+    """A cache miss must not restart training from random weights."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, '.github', 'workflows', 'build.yml'),
+              encoding='utf-8') as fh:
+        wf = fh.read()
+
+    assert 'gguf_to_checkpoint.py' in wf, \
+        'a cold cache still begins from noise'
+    # match the invocation, not the cache keys that also name the file
+    assert wf.index('gguf_to_checkpoint.py') < wf.index('python train_big.py'), \
+        'the checkpoint must be seeded before training reads it'
+
+
+# ----------------------------------------------------------------------
+# The interview step
+# ----------------------------------------------------------------------
+
+@test
+def ci_shows_what_the_model_answers():
+    """The build page must show real answers, not only a score.
+
+    A pass/fail percentage cannot distinguish "the model is broken"
+    from "you skipped the chat template", which is the single most
+    common way this project gets reported as broken.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, '.github', 'workflows', 'build.yml'),
+              encoding='utf-8') as fh:
+        wf = fh.read()
+
+    assert 'interview.py' in wf, 'CI never shows a transcript'
+    assert '--markdown' in wf, \
+        'the transcript is not written to the build summary'
+    # it must run against the model that will ship, i.e. after export
+    assert wf.index('export_gguf.py') < wf.index('interview.py'), \
+        'the interview must run on the exported model'
+
+
+@test
+def interview_reports_but_never_gates():
+    """interview.py must not fail a build; chat_eval.py is the gate.
+
+    Mixing the two would mean a wording change in a sample answer
+    could block a release, and the scored gate already exists.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, 'tools', 'interview.py'),
+              encoding='utf-8') as fh:
+        src = fh.read()
+
+    # the only permitted non-zero exit is "the model would not load"
+    bad = [line.strip() for line in src.splitlines()
+           if 'sys.exit(' in line and 'sys.exit(0)' not in line
+           and 'def ' not in line]
+    for line in bad:
+        assert 'load' in line.lower() or 'SystemExit' in line, \
+            f'interview.py can fail a build: {line}'
+
+
+# ----------------------------------------------------------------------
+# The anti-regression guard must measure what the gate measures
+# ----------------------------------------------------------------------
+
+@test
+def compare_models_decodes_the_way_the_gate_decodes():
+    """The guard must grade at the release gate's temperature.
+
+    It used to grade greedily while the gate samples at 0.7. A model
+    that tied the champion at 95% greedy scored 90% against the
+    champion's 95% on the gate, and the guard waved it through -
+    greedy decoding always takes the top token, so it cannot see a
+    distribution that has gone flat.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    sys.path.insert(0, root)
+
+    with open(os.path.join(root, 'tools', 'chat_eval.py'),
+              encoding='utf-8') as fh:
+        gate_src = fh.read()
+    want_temp = float(re.search(
+        r"'--temperature',\s*type=float,\s*default=([\d.]+)",
+        gate_src).group(1))
+    want_seed = int(re.search(
+        r"'--seed',\s*type=int,\s*default=(\d+)", gate_src).group(1))
+
+    from tools import compare_models
+
+    assert compare_models.GATE_TEMPERATURE == want_temp, (
+        f'guard grades at {compare_models.GATE_TEMPERATURE}, gate runs at '
+        f'{want_temp}')
+    assert compare_models.GATE_SEED == want_seed, (
+        f'guard seeds {compare_models.GATE_SEED}, gate seeds {want_seed}')
+
+
+@test
+def compare_models_reports_both_decodings():
+    """Greedy is still reported - it says what the model knows."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, 'tools', 'compare_models.py'),
+              encoding='utf-8') as fh:
+        src = fh.read()
+    assert 'greedy' in src, 'the greedy reading was dropped entirely'
+
+
+# ----------------------------------------------------------------------
+# The accuracy report
+# ----------------------------------------------------------------------
+
+@test
+def accuracy_rewordings_are_not_in_the_training_data():
+    """Held-out wrappers, or the score measures recall of the corpus.
+
+    chatdata.py teaches each fact wrapped in "Quick question:", "I was
+    wondering," and "Hey,". If the report reused those it would be
+    grading the model on sentences it was trained on, and a rise in
+    the number would mean nothing.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    sys.path.insert(0, root)
+
+    import random as _random
+    import chatdata
+    from tools.accuracy import HELD_OUT_WRAPPERS
+
+    trained = {prompt.strip().lower() for prompt, _answer
+               in chatdata._knowledge_qa(_random.Random(0))}
+
+    for _label, wrapper in HELD_OUT_WRAPPERS:
+        for question, _answer in chatdata.FACTS:
+            probe = wrapper(question).strip().lower()
+            assert probe not in trained, (
+                f'{probe!r} is in the training data; the reworded score '
+                'would measure memorisation')
+
+
+@test
+def lookalike_facts_are_taught_against_each_other():
+    """Facts sharing a template must appear together in one dialogue.
+
+    "How many days are in a week?" and "How many hours are in a day?"
+    differ in two nouns. Taught apart, the model answered the first
+    with "There are twenty-four hours in a day" whenever it sampled.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    sys.path.insert(0, root)
+
+    import random as _random
+    from chatdata import _lookalike_fact_docs
+
+    docs = _lookalike_fact_docs(_random.Random(0), n=200)
+    assert docs, 'no look-alike fact documents are generated'
+
+    # every document must hold at least two different questions
+    for doc in docs[:50]:
+        asked = doc.count('<|im_start|>user')
+        assert asked >= 2, f'only {asked} question(s) in a contrast doc'
+
+    # and the pairing must actually hit the "how many" family
+    joined = '\n'.join(docs).lower()
+    assert 'days are in a week' in joined and 'hours are in a day' in joined, \
+        'the how-many family is never contrasted'
+
+
 # ----------------------------------------------------------------------
 
 def main():

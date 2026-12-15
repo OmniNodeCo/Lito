@@ -60,6 +60,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
 
 from src.bpe import ByteBPE  # noqa: E402
+from src.schedule import lr_multiplier  # noqa: E402
 
 DATA_DIR = os.path.join(ROOT, 'data', 'bigcorpus')
 MODEL_DIR = os.path.join(ROOT, 'checkpoints-big')
@@ -692,6 +693,18 @@ def main():
     parser.add_argument('--max_minutes', type=float, default=0,
                         help='stop early and save once this much wall '
                              'clock has passed (0 = no limit)')
+    parser.add_argument('--schedule', choices=('cosine', 'wsd'),
+                        default='cosine',
+                        help='learning-rate schedule. cosine anneals over '
+                             'the whole run (best for one-shot training); '
+                             'wsd holds it flat and decays only at the '
+                             'end, so repeated --resume runs compound '
+                             'instead of restarting the anneal')
+    parser.add_argument('--decay_frac', type=float, default=0.1,
+                        help='WSD only: fraction of the run spent decaying '
+                             '(0 = pure stable leg, 1 = decay throughout)')
+    parser.add_argument('--min_lr_frac', type=float, default=0.1,
+                        help='WSD only: final LR as a fraction of the peak')
     parser.add_argument('--resume', action='store_true',
                         help='continue training the existing checkpoint '
                              '(loads weights, runs --steps more steps)')
@@ -820,20 +833,17 @@ def main():
     warmup = max(10, args.steps // 50)
 
     def lr_mult(step, elapsed=0.0):
-        """Warmup then cosine decay.
+        """Warmup, then either cosine decay or a WSD schedule.
 
-        With --max_minutes the schedule follows whichever is further
-        along, steps or wall clock, so a run that stops on the time
-        budget still ends with a fully annealed learning rate instead of
-        being cut off mid-schedule. That makes 'train for 2 hours' a
-        first-class option on any machine.
+        The arithmetic lives in src/schedule.py so its shape can be
+        tested without a training environment. See that module for why
+        WSD matters for runs that compound across --resume.
         """
-        if step < warmup:
-            return (step + 1) / warmup
-        t = (step - warmup) / max(1, args.steps - warmup)
-        if args.max_minutes:
-            t = max(t, elapsed / (args.max_minutes * 60))
-        return 0.1 + 0.45 * (1 + math.cos(math.pi * min(1.0, t)))
+        return lr_multiplier(
+            step, args.steps, schedule=args.schedule, warmup=warmup,
+            decay_frac=args.decay_frac, min_lr_frac=args.min_lr_frac,
+            elapsed=elapsed,
+            max_seconds=(args.max_minutes * 60) if args.max_minutes else 0.0)
 
     def set_lrs(step, elapsed=0.0):
         m = lr_mult(step, elapsed)

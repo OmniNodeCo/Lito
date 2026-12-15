@@ -135,6 +135,29 @@ _SYNONYM_PATTERNS = [
 _PRONOUN_COREF_RE = re.compile(
     r"\b(it|this|that|they|them|these|those|he|she|him|her)\b(?!['\u2019][a-z])", re.I)
 
+# Reactions to the previous answer, where "that" means "what you just
+# said" rather than the topic being discussed.
+#
+# Coreference used to rewrite these: ask about France, say "that was
+# useful", and the resolver produced "france was useful", which matches
+# no small-talk pattern and fell through to a knowledge-base lookup
+# about France. The compliment was answered with "I don't have reliable
+# local knowledge about that." Standalone the same phrase worked fine,
+# so it only broke in actual conversation - the only place anyone would
+# ever type it.
+_REACTION_RE = re.compile(
+    r"(?:thanks?[,.! ]+)?"
+    r"(?:that|this|it)\s*(?:'s|s)?\s*(?:was|is|were)?\s*"
+    r"(?:(?:really|very|so|super|quite|pretty)\s+)?"
+    r"(?:(?:helpful|useful|great|good|perfect|awesome|amazing|funny|"
+    r"hilarious|brilliant|excellent|interesting|clear|right|correct|"
+    r"wrong|incorrect|useless|unhelpful|confusing)"
+    r"|(?:really\s+)?(?:helped|helps|worked|works)"
+    r"|(?:did|does|do)\s*n[o']?t\s+(?:help|work|make sense)"
+    r"|(?:did|does|do)\s+not\s+(?:help|work|make sense)"
+    r"|(?:makes?|made)\s+no\s+sense)"
+    r"[.!, ]*", re.I)
+
 
 # ----------------------------------------------------------------------
 # Data classes
@@ -444,6 +467,10 @@ class Analyzer:
     def _resolve_coreference(self, text: str, topic: str) -> Tuple[str, bool]:
         """Replace standalone pronouns with the conversation's last topic."""
         if not _PRONOUN_COREF_RE.search(text):
+            return text, False
+        # "that was useful" is about the answer, not about the topic.
+        # Substituting the topic here turns a compliment into a search.
+        if _REACTION_RE.fullmatch(text.strip()):
             return text, False
         resolved = _PRONOUN_COREF_RE.sub(topic.strip(), text)
         return resolved, True

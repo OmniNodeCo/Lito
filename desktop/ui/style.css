@@ -238,6 +238,24 @@ body {
 .msg.lito .bubble { background: transparent; border: 1px solid var(--border); border-top-left-radius: 4px; }
 .msg .meta { font-size: 11px; color: var(--text-dim); margin-top: 5px; }
 
+/* which brain answered - a quiet chip inside the bubble, so a wrong
+   answer immediately says whether to fix the model, the knowledge base
+   or an extension. Stays legible but never competes with the text. */
+.source-chip {
+  display: inline-block; margin: 7px 0 0; padding: 1px 7px;
+  border-radius: 999px; font-family: var(--mono); font-size: 10px;
+  letter-spacing: 0.3px; color: var(--text-faint);
+  border: 1px solid var(--border); background: rgba(255, 255, 255, 0.02);
+  user-select: none; vertical-align: middle;
+}
+.msg.lito .bubble:hover .source-chip { color: var(--text-dim); }
+/* the neural brains get the accent - everything else stays neutral */
+.source-chip.source-chat-model,
+.source-chip.source-story-model {
+  color: var(--accent); border-color: var(--accent-soft);
+  background: var(--accent-soft);
+}
+
 /* typing indicator */
 .typing { display: inline-flex; gap: 5px; padding: 6px 2px; }
 .typing span {

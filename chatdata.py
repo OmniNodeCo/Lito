@@ -217,14 +217,32 @@ INTENTS = [
      ['No need to apologise at all!', 'No worries - it happens.',
       'That is perfectly fine. What would you like to do next?']),
 
+    # Praise and criticism look alike to a tiny model - both are short
+    # verdicts on the previous answer - and it used to read "that was
+    # helpful" as a complaint and apologise for being wrong. Weight 2
+    # and plenty of phrasings, so the difference is actually learned.
     (['you are smart', "you're clever", 'good job', 'nice answer',
-      'well done', 'you are funny', 'i like you', 'you are helpful'],
+      'well done', 'you are funny', 'i like you', 'you are helpful',
+      'that was helpful', "that's helpful", 'that helped',
+      'that helped a lot', 'thanks that helped', 'very helpful',
+      'that was useful', "that's useful", 'that was great',
+      "that's great", 'great answer', 'great job', 'nice one',
+      'perfect', 'perfect thanks', 'exactly', "that's right",
+      'correct', "that's correct", 'awesome', 'brilliant', 'excellent',
+      'good answer', 'nice work', 'well said', 'you are doing great',
+      'you are the best', 'clever answer', 'love it', 'cool thanks'],
      ['Thank you, that is kind of you to say!',
       'Thanks! I am only small, so that means a lot.',
-      'Thank you! I enjoy talking with you too.']),
+      'Thank you! I enjoy talking with you too.',
+      'Glad it helped! Anything else you would like to know?',
+      'Happy to help. What else can I do for you?',
+      'Thanks! Ask me anything else you like.'], 2),
 
     (['you are wrong', "that's wrong", 'that is not right', 'that makes '
-      'no sense', 'you made a mistake'],
+      'no sense', 'you made a mistake', 'that was wrong',
+      "that's not helpful", 'that did not help', 'that was useless',
+      'wrong answer', 'that is incorrect', 'nope', 'not quite',
+      "that's not it", 'you misunderstood'],
      ['You may well be right - I am a small model and I do get things wrong. '
       'Thank you for correcting me.',
       'Sorry about that. Could you tell me the right answer, or ask me in a '
@@ -276,6 +294,23 @@ INTENTS = [
      ['I am offline and my knowledge is fixed from training, so I do not '
       'know anything about today.',
       'I cannot look things up, so I would only be guessing. Sorry!']),
+
+    # Questions about the user personally. A model with no memory and no
+    # senses cannot answer these, and the failure mode is not a wrong
+    # fact - it is confident invention, or reciting its own system
+    # prompt back at you. Both are worse than "I don't know".
+    (['what did i eat yesterday', 'what did i do yesterday',
+      'what is my name', 'where do i live', 'how old am i',
+      'what did i say earlier', 'do you remember me',
+      'what is my favourite colour', 'what is my favorite food',
+      'where am i', 'what am i wearing', 'what did i tell you before',
+      'who am i', 'what is my job', 'when is my birthday'],
+     ['I have no memory of you between messages, so I genuinely do not '
+      'know. You could tell me and I will use it for this chat.',
+      'I cannot know that - I have no memory of earlier conversations '
+      'and no way to see you.',
+      'That is about you, and I have no way to know it. Tell me and I '
+      'will remember it while we talk.']),
 
     (['search the web for me', 'google it', 'look it up online'],
      ['I cannot browse the internet myself. I can only answer from what I '
@@ -462,17 +497,37 @@ def _number_qa(rng):
     # Small range on purpose: a model that always gets 7 + 5 right is
     # worth more than one that fumbles every sum up to 20. Fewer facts
     # means each one is seen about twice as often in training.
+    # One sampled phrasing per pair taught the *shape* of an answer but
+    # not the answer: "2 + 3" came back as 5 while "What is 2 plus 3?"
+    # came back as 6 - the same fact, decided by the wrapper around it.
+    # Addition measured 85%, subtraction 73%. Each pair now gets three
+    # wordings (all of them for the small sums people actually test
+    # with), so the pair is seen often enough to be memorised rather
+    # than interpolated.
+    def forms_for(a, b, forms):
+        if a <= 5 and b <= 5:
+            return forms
+        picked = list(forms)
+        rng.shuffle(picked)
+        # Two wordings for the larger pairs. Three made sums half of
+        # the whole conversation core, which is capacity spent on
+        # arithmetic that the app answers with a calculator anyway.
+        return picked[:2]
+
     for a in range(0, 13):
         for b in range(0, 13):
-            qa.append((rng.choice(add_forms).format(a=a, b=b),
-                       f'{a} plus {b} is {a + b}.'))
+            for form in forms_for(a, b, add_forms):
+                qa.append((form.format(a=a, b=b),
+                           f'{a} plus {b} is {a + b}.'))
             if a >= b:
-                qa.append((rng.choice(sub_forms).format(a=a, b=b),
-                           f'{a} minus {b} is {a - b}.'))
+                for form in forms_for(a, b, sub_forms):
+                    qa.append((form.format(a=a, b=b),
+                               f'{a} minus {b} is {a - b}.'))
     for a in range(0, 11):
         for b in range(0, 11):
-            qa.append((rng.choice(mul_forms).format(a=a, b=b),
-                       f'{a} times {b} is {a * b}.'))
+            for form in forms_for(a, b, mul_forms):
+                qa.append((form.format(a=a, b=b),
+                           f'{a} times {b} is {a * b}.'))
     for a in (2, 3, 4, 5, 6, 7, 8, 9, 10):
         qa.append((f'What is half of {a * 2}?', f'Half of {a * 2} is {a}.'))
         qa.append((f'What is double {a}?', f'Double {a} is {a * 2}.'))
@@ -498,7 +553,35 @@ def _knowledge_qa(rng):
         for form in cap_forms:
             qa.append((form.format(c=country),
                        f'The capital of {country} is {city}.'))
-    qa.extend(FACTS)
+    # Capitals are taught in five wordings and the model answers them
+    # 100% of the time. The 49 entries in FACTS were taught in exactly
+    # one wording each, and they measure 98% asked verbatim but 76%
+    # asked any other way - the model learned the sentence, not the
+    # fact. Same cure: wrap each question the way people really open
+    # one. The wrappers leave the question itself intact, so the model
+    # learns to find a question inside a sentence rather than to match
+    # a fixed string.
+    # Real questions arrive wrapped in chatter, before and after. The
+    # model scored 98% on a fact asked verbatim and 73% on the same
+    # fact with a remark stuck on the end, because every training
+    # example ended at the question mark. These teach it to locate the
+    # question inside a sentence instead of matching the whole string.
+    #
+    # tools/accuracy.py measures this with wrappers that are NOT in
+    # this list ("Can you tell me - ...", "... I would like to know."),
+    # and a test enforces the separation. Adding those exact wrappers
+    # here would turn the report into a memorisation check.
+    lead_ins = ['Quick question: {q}', 'I was wondering, {b}', 'Hey, {b}',
+                'One more thing - {b}', 'Just curious, {b}']
+    trailers = ['{q} Thanks!', '{q} if you know.', '{q} Any idea?',
+                '{q} I always forget.']
+    for question, answer in FACTS:
+        bare = question[0].lower() + question[1:] if question else question
+        qa.append((question, answer))
+        for form in lead_ins:
+            qa.append((form.format(q=question, b=bare), answer))
+        for form in trailers:
+            qa.append((form.format(q=question), answer))
     word_forms = ['What does {w} mean?', 'what is the meaning of {w}',
                   'define {w}', 'what does the word {w} mean?']
     for word, meaning in WORDS:
@@ -509,6 +592,64 @@ def _knowledge_qa(rng):
                    if not word.startswith(('a', 'e', 'i', 'o', 'u'))
                    else f'Here is one: "He felt {word} all day."'))
     return qa
+
+
+def _plain_doc(user, reply):
+    """One exchange with no ChatML markers at all.
+
+    Lito's GGUF carries `tokenizer.chat_template`, and every mainstream
+    loader applies it. Some do not, and a plain completion loader then
+    feeds the model a bare "hello" - which a ChatML-only model
+    completes as a sentence fragment ("hello" -> "?") rather than
+    answering. That looks exactly like a broken model to anyone who
+    does not know about chat templates.
+
+    A small share of template-free exchanges fixes it: the model learns
+    that a bare greeting on its own line is followed by a reply, so it
+    degrades into something sensible instead of gibberish. The ChatML
+    form still dominates the corpus by an order of magnitude, and the
+    release gate measures the ChatML path, so this cannot quietly
+    replace the format we actually use.
+    """
+    return f'{user}\n{reply}\n'
+
+
+def _recase(text, rng):
+    """Rewrite a *user* turn the sloppy way people actually type.
+
+    The model was trained only on properly written prompts, and it
+    became genuinely case-brittle as a result:
+
+        "How many days are in a week?"  -> "There are seven days in a week."
+        "how many days are in a week?"  -> "I'm good, thanks!"
+        "What is the capital of France?" -> "The capital of France is Paris."
+        "what is the capital of france?" -> "The capital of India is New Delhi."
+
+    Nobody holds shift for a chat window, so the fix belongs in the
+    data: show the same question lower-cased, or without its question
+    mark, and let the model learn that neither changes the meaning.
+    Only the user side is touched - replies stay properly written,
+    because that is what we want generated.
+    """
+    roll = rng.random()
+    if roll < 0.45:
+        text = text.lower()
+    elif roll < 0.55:
+        text = text.upper()
+    if rng.random() < 0.30 and text.endswith('?'):
+        text = text[:-1]
+    return text
+
+
+def _case_augment(pairs, rng, fraction=0.5):
+    """Add sloppily-typed copies of a fraction of the Q&A pairs."""
+    extra = []
+    for user, reply in pairs:
+        if rng.random() < fraction:
+            variant = _recase(user, rng)
+            if variant != user:
+                extra.append((variant, reply))
+    return extra
 
 
 def _intent(entry):
@@ -534,7 +675,65 @@ CONTRASTS = [
      ['who are you', 'what are you?']),
     (['thanks', 'thank you'],
      ['bye', 'goodbye']),
+    # praise vs criticism: both are two-word verdicts on the last answer
+    (['that was helpful', 'that helped', "that's useful"],
+     ["that's not helpful", 'that did not help', 'that was wrong']),
+    (['good job', 'nice answer', 'perfect'],
+     ['wrong answer', 'that is incorrect', 'not quite']),
 ]
+
+
+def _lookalike_fact_docs(rng, n=420):
+    """Facts that look alike, taught against each other in one dialogue.
+
+    "How many days are in a week?" and "How many hours are in a day?"
+    share every word that carries the grammar and differ only in two
+    nouns, and their answers share a template too. Taught apart, the
+    model learns the shape and fills the nouns in by feel: asked at
+    temperature 0.7 for the days in a week it answered "There are
+    twenty-four hours in a day." - a fluent, confident sentence that
+    answers a different question.
+
+    Greedy decoding hid this completely. The fix is the same mechanism
+    CONTRASTS already uses for good morning / good night: put both in
+    one conversation, where the only way to get the second answer
+    right is to read the nouns in the second question.
+    """
+    families = {}
+    for question, answer in FACTS:
+        key = ' '.join(question.lower().split()[:2])
+        families.setdefault(key, []).append((question, answer))
+    families = [group for group in families.values() if len(group) > 1]
+    if not families:
+        return []
+
+    docs = []
+    for _ in range(n):
+        group = rng.choice(families)
+        size = min(len(group), 3 if rng.random() < 0.35 else 2)
+        docs.append(_doc(rng.sample(group, size)))
+    return docs
+
+
+def _adjacent_sum_docs(rng, n=320):
+    """Neighbouring sums in one dialogue, for the same reason.
+
+    "7 plus 5" and "7 plus 6" differ by one token and the model used
+    to answer the first with 10. Asking both in one conversation makes
+    the second operand the thing that decides the answer.
+    """
+    docs = []
+    for _ in range(n):
+        a = rng.randint(0, 12)
+        b = rng.randint(0, 11)
+        turns = [(f'What is {a} plus {b}?', f'{a} plus {b} is {a + b}.'),
+                 (f'and {a} plus {b + 1}?', f'{a} plus {b + 1} is {a + b + 1}.')]
+        if rng.random() < 0.4:
+            c = rng.randint(0, 12)
+            turns.append((f'what about {c} plus {b}?',
+                          f'{c} plus {b} is {c + b}.'))
+        docs.append(_doc(turns))
+    return docs
 
 
 def _contrast_docs(rng, index, n=400):
@@ -575,7 +774,8 @@ def build_chat_core(rng=None, repeat=3):
                 reply = rng.choice(replies)
                 system = (rng.choice(SYSTEM_PROMPTS)
                           if rng.random() < 0.25 else None)
-                docs.append(_doc([(user, reply)], system))
+                text = _recase(user, rng) if rng.random() < 0.35 else user
+                docs.append(_doc([(text, reply)], system))
 
     # 2. short multi-turn conversations: greeting then a real question
     qa_pool = _knowledge_qa(rng) + _number_qa(rng)
@@ -593,12 +793,30 @@ def build_chat_core(rng=None, repeat=3):
                                       'Any time!'])))
         docs.append(_doc(turns))
 
-    # 3. the knowledge itself, one turn at a time
+    # 3. the knowledge itself, one turn at a time - plus the same
+    #    questions typed the way people really type them
     for user, assistant in qa_pool:
+        docs.append(_doc([(user, assistant)]))
+    for user, assistant in _case_augment(qa_pool, rng):
         docs.append(_doc([(user, assistant)]))
 
     # 4. look-alike prompts, taught against each other
     docs.extend(_contrast_docs(rng, index))
+    docs.extend(_lookalike_fact_docs(rng))
+    docs.extend(_adjacent_sum_docs(rng))
+
+    # 5. a small template-free share, so the file still behaves when a
+    #    loader ignores tokenizer.chat_template (see _plain_doc)
+    basics = []
+    for entry in INTENTS[:12]:          # greetings, identity, small talk
+        users, replies, _weight = _intent(entry)
+        for user in users:
+            basics.append((user, rng.choice(replies)))
+    rng.shuffle(basics)
+    for user, reply in basics:
+        docs.append(_plain_doc(user, reply))
+        if rng.random() < 0.4:
+            docs.append(_plain_doc(_recase(user, rng), reply))
 
     rng.shuffle(docs)
     return docs

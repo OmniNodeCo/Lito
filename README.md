@@ -29,9 +29,14 @@ English dictionary, and live web search.
   (The old tkinter GUI was removed in v1.2.1 — Python is only the AI
   engine)
 - **Optional extensions** — small plugins in `extensions/` add instant
-  skills (calculator, dice, date & time ship built-in). Toggle them per
-  session with `/extensions on|off <name>` or in the desktop app; the
-  state persists
+  skills (calculator, unit conversion, memory, dice, date & time ship
+  built-in). Toggle them per session with `/extensions on|off <name>` or
+  in the desktop app; the state persists
+- **Every answer says which brain produced it** — a reply can come from
+  the neural net, the dictionary, the knowledge base, an extension or
+  the web, and the UI labels each one. `/brains` lists them all. This is
+  not cosmetic: it is how you tell a model problem from a routing
+  problem, and it caught two wrong answers the moment it shipped
 - **Chat and answer questions** using a transformer language model trained from
   scratch, a built-in knowledge base and BM25 knowledge retrieval
 - **A real GGUF chat model, run in-house** (v1.2.6) — a from-scratch
@@ -42,8 +47,15 @@ English dictionary, and live web search.
   using its **own numpy inference engine** (`src/llama_np.py` — GGUF
   reader, KV-cache attention, RoPE, SwiGLU, sampling, ChatML chat, all
   from scratch), no ML frameworks involved; the very same file also runs
-  in llama.cpp, LM Studio or Ollama like any open-weight model. CI trains
-  the model for every release.
+  in llama.cpp, LM Studio or Ollama like any open-weight model. CI
+  continues training the model for every release, and never publishes one
+  that scores worse than the model it replaces.
+
+  **Running the GGUF yourself:** use the chat template. The file carries
+  `tokenizer.chat_template` (ChatML), and the model is trained only on
+  that format — a plain completion loader that skips it will produce
+  junk from a perfectly good model. In llama.cpp:
+  `llama-cli -m lito-chat.gguf -cnv --temp 0.3`.
 - **Natural conversation** — apologies ("sorry"), acknowledgements ("ok",
   "cool"), praise, "help" and other social cues get real conversational
   replies instead of canned non-answers
@@ -154,6 +166,11 @@ the version database or train your own (see below).
 | `/calc <expr>` | Calculator extension — evaluate a math expression |
 | `/roll 2d6` | Dice extension — roll dice |
 | `/time` | Date & time extension — show current date and time |
+| `/convert 10 km to miles` | Units extension — convert units |
+| `/remember my name is Sam` | Memory extension — store a fact |
+| `/memories` | Memory extension — list what Lito remembers |
+| `/forget <thing>` / `/forget all` | Memory extension — forget it |
+| `/brains` | List every brain, its state and its size |
 | `/info` | Model, dictionary, version and search status |
 | `/reset`, `/help`, `/quit` | Conversation management |
 
@@ -182,15 +199,19 @@ user input
 ┌──────────────────────────────────────────────────────────┐
 │ Router (src/brain.py)                                    │
 │ 1. small talk & identity                                 │
-│ 2. optional extensions (calculator, dice, ...)           │
-│ 3. dictionary intents: define / spell / is-a-word /      │
+│ 2. optional extensions (calculator, units, memory, ...)  │
+│ 3. short *closed* questions → the chat model, if it is   │
+│    on-topic and gives the same answer when resampled     │
+│ 4. dictionary intents: define / spell / is-a-word /      │
 │    synonyms (src/dictionary.py, WordNet offline)         │
 │    └─ unknown word? search online, LEARN it, remember it │
-│ 4. BM25 retrieval over knowledge base + corpus           │
+│ 5. BM25 retrieval over knowledge base + corpus           │
 │    (score + weighted-coverage confidence)                │
-│ 5. web search fallback (src/search.py, Wikipedia + DDG)  │
-│ 6. neural blending from the trained model                │
+│ 6. web search fallback (src/search.py, Wikipedia + DDG)  │
+│ 7. neural blending from the trained model                │
 └──────────────────────────────────────────────────────────┘
+   every route records `brain.last_source`, so the reply can say
+   which of them answered
    │
    ▼
 combined answer (all clause answers joined)
@@ -278,9 +299,30 @@ def handle_command(cmd: str, args: str, brain) -> str:
 
 Lito asks every enabled extension in turn after small talk and before the
 dictionary; the first non-empty reply wins. Enabled/disabled state is
-persisted in `data/extensions.json`. Built-ins: **calculator** ("what is
-2 + 2 * 10", "15% of 200"), **dice** ("roll 2d6") and **datetime** ("what
-time is it?").
+persisted in `data/extensions.json`, and the extension that replied is
+named in `ExtensionManager.last_handler` so the answer can be labelled.
+
+Built-ins:
+
+| Extension | Examples |
+|---|---|
+| **calculator** | "what is 2 + 2 * 10", "15% of 200" |
+| **units** | "convert 10 km to miles", "20 C in F", "how many minutes in an hour" |
+| **memory** | "remember my name is Sam", "what is my name?", "forget all" |
+| **dice** | "roll 2d6", "/roll 3d8" |
+| **datetime** | "what time is it?", "what day is it today?" |
+
+`units` and `calculator` exist because exactness is not something a
+5.7M-parameter network can promise: asked for 2 + 3 the model answers
+"6", and asked how many feet are in a mile it will happily invent a
+number. Twenty lines of Python get both right every time, so those
+questions never reach the net.
+
+`memory` exists because the model's context is three turns and nothing
+survives a restart. It stores only what you explicitly ask it to
+("remember ..."), in plain JSON you can read and delete, and it answers
+"what is my X" only when it actually holds an X — otherwise the question
+falls through to the rest of the brain.
 
 ### The chat model: GGUF, run by its own engine (v1.2.6)
 
@@ -411,6 +453,23 @@ Models that do not state their provenance are also ranked *below* ones
 that do, so a leftover download can no longer shadow a good model just
 by sitting in a higher-priority folder.
 
+**Second possibility: you skipped the chat template.** The model is
+trained on ChatML and the GGUF carries `tokenizer.chat_template`, but
+a plain completion run ignores it, and then a bare `hello` is just a
+word to continue rather than a greeting to answer:
+
+```bash
+llama-cli -m lito-chat.gguf -p "hello"            # -> "?"      (wrong)
+llama-cli -m lito-chat.gguf -cnv --temp 0.3       # -> a reply  (right)
+```
+
+Both the `-p` output and the `-cnv` output come from the *same healthy
+file*. Lito's own engine (`python main.py`) always applies the
+template, so this only bites when you drive the GGUF yourself. The
+training corpus now includes a small template-free share so the bare
+case degrades into something sensible instead of punctuation, but
+`-cnv` is still the supported way to run it.
+
 ### "Which model is answering me?" (`tools/doctor.py`)
 
 Nonsense out of a chat model is nearly always the *wrong file*, not a
@@ -449,6 +508,11 @@ turns amber, and `/model` in the chat prints the same line.
 pip install torch                     # plus numpy, already required
 python train_big.py                   # -> checkpoints-big/checkpoint.pt
 python train_big.py --resume          # optional: keep training
+
+# Compounding runs: chain stable legs, then anneal once for the release.
+python train_big.py --schedule wsd --decay_frac 0 --max_minutes 90
+python train_big.py --resume --schedule wsd --decay_frac 0 --max_minutes 90
+python train_big.py --resume --schedule wsd --decay_frac 1 --max_minutes 90
 # 2. export to GGUF
 python export_gguf.py                 # -> lito-chat.gguf
 # 3. the app picks it up from the repo root automatically (or drop the
@@ -468,6 +532,7 @@ reproduces the throughput rows):
 | **parallel tokenization** | the BPE pass runs one worker per core: 7.87M tokens in **85s** |
 | **`--max_minutes`** | the cosine schedule follows whichever is further along, steps or wall clock, so "train for 90 minutes" ends fully annealed on any machine |
 | **data annealing** | the last 30% of training mixes the conversation core in (up to half the batches), so the last thing the model learns is the first thing a user types. `--core_anneal` / `--core_mix` |
+| **`--schedule wsd`** | warmup → long **stable** phase → short decay, instead of annealing across the whole run. Cosine is right for one run and wrong for a sequence of them: every `--resume` restarts the anneal, so ten 90-minute CI runs give ten half-annealed models rather than one model trained for fifteen hours. With WSD the stable leg extends indefinitely and the decay is spent once, on the release build. `--decay_frac 0` = pure stable leg (chain these), `--decay_frac 1` = final anneal. Default stays `cosine`, bit-for-bit |
 
 Together, on the same 2-core box: **1,179 steps / 7.2M tokens in 62
 minutes**, validation loss **3.62 → 2.26**. The previous code spent the
@@ -590,13 +655,75 @@ logits equivalence check.
 Two GitHub Actions workflows handle packaging and publishing:
 
 - **Build** (`.github/workflows/build.yml`) — on every push to main it runs
-  the tests, **trains a fresh `lito-chat.gguf` from scratch**, verifies it
-  loads and chats through the numpy engine, then builds per platform
+  the tests, **continues training `lito-chat.gguf`** from a cached
+  checkpoint (WSD schedule, so runs compound instead of restarting the
+  anneal), verifies it loads and chats through the numpy engine, **checks
+  the new model against the one it would replace and keeps the better of
+  the two**, then builds per platform
   (Windows, Linux, macOS Apple silicon): the frozen **`LitoEngine`**
   (Python + numpy + data + the GGUF model inside) and the **Go desktop
   app**, assembling the self-contained `LitoDesktop-*.zip` bundles plus
-  the engine-only zips the in-app setup downloads. It also keeps the
-  `latest-model` release up to date.
+  the engine-only zips the in-app setup downloads. It refreshes the
+  `latest-model` release only when the newly trained model actually won
+  the comparison.
+
+  That comparison exists because of a real failure: the workflow used to
+  train from scratch on a 90-minute budget, while the model committed to
+  the repo had accumulated several resumed runs (2,111 steps, val 1.9546).
+  Each build therefore published a model *weaker* than the one in git —
+  and the release is what people download. `tools/compare_models.py`
+  grades both and exits non-zero on a regression:
+
+  It grades at the *gate's* temperature, which it did not always do. It
+  used to decode greedily while the gate samples at 0.7, and a model
+  that tied the champion at 95% greedy scored 90% on the gate against
+  the champion's 95% — the guard waved through the exact regression it
+  exists to stop. Greedy decoding always takes the top token, so it
+  cannot see a distribution that has gone flat: asked how many days are
+  in a week, that model answered "There are twenty-four hours in a day"
+  only when sampling.
+
+  ```
+  python tools/compare_models.py --champion old.gguf --challenger new.gguf
+  ```
+
+  Two more things make the build honest. Training now **compounds**: the
+  checkpoint is cached between runs, and on a cold cache
+  `tools/gguf_to_checkpoint.py` rebuilds a trainable checkpoint (and the
+  matching vocabulary) straight out of the committed GGUF, so a cache
+  miss resumes from 2,111 steps instead of restarting from noise. The
+  round trip is exact — exporting a seeded checkpoint reproduces the
+  original tensors byte for byte, which a test enforces.
+
+  And every build **prints what the model actually says**:
+
+  ```
+  python tools/interview.py --raw --markdown
+  ```
+
+  A score tells you a model is 90%; a transcript tells you *how* it is
+  wrong. The step writes a real Q&A session to the run's job summary —
+  greetings, identity, facts, sloppy typing, a story, and questions it
+  should refuse — so a regression is visible at a glance instead of
+  being a number that moved. It never fails a build; `chat_eval.py` is
+  the gate.
+
+  Alongside it, `tools/accuracy.py` scores every capital, fact and sum
+  the model was taught — and the same facts reworded:
+
+  ```
+  python tools/accuracy.py
+  ```
+
+  The reworded rows are the interesting ones, and they are reworded
+  with phrasings the training data does not contain (a test enforces
+  that, or the number would just be measuring recall of the corpus).
+  That distinction found the main weakness: capitals are taught in
+  five wordings and score 100% however you ask, while facts taught in
+  one wording scored 98% verbatim and 63% reworded. The model had
+  memorised sentences, not facts. Teaching each fact several ways, and
+  teaching look-alike facts against each other, took the overall score
+  from 84% to 93%.
 - **Release** (`.github/workflows/release.yml`) — publishes a versioned
   release from a green build run of the exact commit being released,
   waiting for a concurrent build when needed. Trigger it from the Actions
@@ -625,7 +752,12 @@ data/                 offline dictionary data (see data/README.md); the
                       GGUF training corpus is fetched into data/bigcorpus/
 checkpoints-big/      training output (created by train_big.py)
 tools/                dictionary build scripts, chat_eval.py (release
-                      quality gate), bench_speed.py (throughput numbers)
+                      quality gate), compare_models.py (anti-regression),
+                      interview.py (prints what the model answers),
+                      accuracy.py (scores what it gets right),
+                      gguf_to_checkpoint.py (GGUF -> trainable checkpoint),
+                      doctor.py (which model is answering?),
+                      bench_speed.py (throughput numbers)
 tests/                feature tests (test_features.py, test_gguf_pipeline.py)
 build.py, build.yml   PyInstaller packaging config
 .github/workflows/    CI: build.yml (train + package + Go desktop), release.yml (publish)
