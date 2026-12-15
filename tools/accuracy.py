@@ -33,12 +33,25 @@ sys.path.insert(0, ROOT)
 
 from src.llama_np import LlamaEngine        # noqa: E402
 
-# Wrappers the training data does not use, so this measures
-# generalisation rather than recall.
+# Two different things are worth measuring, and lumping them together
+# flatters the result.
+#
+# TRAINED_TRANSFORMS are shapes chatdata.py deliberately trains on -
+# _case_augment lowercases a share of the user side and drops trailing
+# question marks. Scoring these says whether that augmentation worked.
+# It is not evidence of generalisation and is not labelled as such.
+CASE_TRANSFORMS = [
+    ('lowercase, no "?"', lambda q: q.lower().rstrip('?')),
+]
+
+# HELD_OUT_WRAPPERS appear nowhere in the training data - not as a
+# wrapper, not as a case variant. A test enforces that. These are the
+# rows that say whether the model can find a question inside a
+# sentence it has never seen, which is the difference between knowing
+# a fact and having memorised a sentence.
 HELD_OUT_WRAPPERS = [
-    lambda q: q.lower().rstrip('?'),
-    lambda q: f'Can you tell me - {q[0].lower() + q[1:]}',
-    lambda q: f'{q} I would like to know.',
+    ('"can you tell me"', lambda q: f'Can you tell me - {q[0].lower() + q[1:]}'),
+    ('trailing remark', lambda q: f'{q} I would like to know.'),
 ]
 
 STOPWORDS = {'the', 'is', 'are', 'a', 'an', 'of', 'in', 'there', 'to',
@@ -123,17 +136,22 @@ def run(gguf, markdown=False, show_misses=True):
     examples += misses
 
     right, total, misses = score_facts(engine, capitals,
-                                       HELD_OUT_WRAPPERS[1])
-    rows.append(('Capitals, reworded', right, total))
+                                       HELD_OUT_WRAPPERS[0][1])
+    rows.append(('Capitals, held-out wording', right, total))
     examples += misses
 
     right, total, misses = score_facts(engine, facts)
     rows.append(('Facts, asked plainly', right, total))
     examples += misses
 
-    for i, wrapper in enumerate(HELD_OUT_WRAPPERS):
+    for label, wrapper in CASE_TRANSFORMS:
         right, total, misses = score_facts(engine, facts, wrapper)
-        rows.append((f'Facts, reworded #{i + 1}', right, total))
+        rows.append((f'Facts, {label}', right, total))
+        examples += misses
+
+    for label, wrapper in HELD_OUT_WRAPPERS:
+        right, total, misses = score_facts(engine, facts, wrapper)
+        rows.append((f'Facts, held out: {label}', right, total))
         examples += misses
 
     for name, template, op in [
@@ -163,13 +181,14 @@ def run(gguf, markdown=False, show_misses=True):
     else:
         lines.append(f'model: {gguf}')
         lines.append('')
+        width = max(len(label) for label, _r, _t in rows)
         for label, right, total in rows:
             pct = right / total if total else 0
             bar = '#' * int(pct * 24)
-            lines.append(f'  {label:<28} {right:>4}/{total:<4} '
+            lines.append(f'  {label:<{width}}  {right:>4}/{total:<4} '
                          f'{pct:>4.0%}  {bar}')
         lines.append('')
-        lines.append(f'  {"overall":<28} {got:>4}/{out_of:<4} '
+        lines.append(f'  {"overall":<{width}}  {got:>4}/{out_of:<4} '
                      f'{got / out_of:>4.0%}')
 
     if show_misses and examples:

@@ -1382,7 +1382,7 @@ def accuracy_rewordings_are_not_in_the_training_data():
     trained = {prompt.strip().lower() for prompt, _answer
                in chatdata._knowledge_qa(_random.Random(0))}
 
-    for wrapper in HELD_OUT_WRAPPERS:
+    for _label, wrapper in HELD_OUT_WRAPPERS:
         for question, _answer in chatdata.FACTS:
             probe = wrapper(question).strip().lower()
             assert probe not in trained, (

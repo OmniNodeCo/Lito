@@ -561,12 +561,27 @@ def _knowledge_qa(rng):
     # one. The wrappers leave the question itself intact, so the model
     # learns to find a question inside a sentence rather than to match
     # a fixed string.
+    # Real questions arrive wrapped in chatter, before and after. The
+    # model scored 98% on a fact asked verbatim and 73% on the same
+    # fact with a remark stuck on the end, because every training
+    # example ended at the question mark. These teach it to locate the
+    # question inside a sentence instead of matching the whole string.
+    #
+    # tools/accuracy.py measures this with wrappers that are NOT in
+    # this list ("Can you tell me - ...", "... I would like to know."),
+    # and a test enforces the separation. Adding those exact wrappers
+    # here would turn the report into a memorisation check.
+    lead_ins = ['Quick question: {q}', 'I was wondering, {b}', 'Hey, {b}',
+                'One more thing - {b}', 'Just curious, {b}']
+    trailers = ['{q} Thanks!', '{q} if you know.', '{q} Any idea?',
+                '{q} I always forget.']
     for question, answer in FACTS:
-        qa.append((question, answer))
         bare = question[0].lower() + question[1:] if question else question
-        qa.append((f'Quick question: {question}', answer))
-        qa.append((f'I was wondering, {bare}', answer))
-        qa.append((f'Hey, {bare}', answer))
+        qa.append((question, answer))
+        for form in lead_ins:
+            qa.append((form.format(q=question, b=bare), answer))
+        for form in trailers:
+            qa.append((form.format(q=question), answer))
     word_forms = ['What does {w} mean?', 'what is the meaning of {w}',
                   'define {w}', 'what does the word {w} mean?']
     for word, meaning in WORDS:

@@ -674,6 +674,15 @@ Two GitHub Actions workflows handle packaging and publishing:
   and the release is what people download. `tools/compare_models.py`
   grades both and exits non-zero on a regression:
 
+  It grades at the *gate's* temperature, which it did not always do. It
+  used to decode greedily while the gate samples at 0.7, and a model
+  that tied the champion at 95% greedy scored 90% on the gate against
+  the champion's 95% — the guard waved through the exact regression it
+  exists to stop. Greedy decoding always takes the top token, so it
+  cannot see a distribution that has gone flat: asked how many days are
+  in a week, that model answered "There are twenty-four hours in a day"
+  only when sampling.
+
   ```
   python tools/compare_models.py --champion old.gguf --challenger new.gguf
   ```
@@ -698,6 +707,23 @@ Two GitHub Actions workflows handle packaging and publishing:
   should refuse — so a regression is visible at a glance instead of
   being a number that moved. It never fails a build; `chat_eval.py` is
   the gate.
+
+  Alongside it, `tools/accuracy.py` scores every capital, fact and sum
+  the model was taught — and the same facts reworded:
+
+  ```
+  python tools/accuracy.py
+  ```
+
+  The reworded rows are the interesting ones, and they are reworded
+  with phrasings the training data does not contain (a test enforces
+  that, or the number would just be measuring recall of the corpus).
+  That distinction found the main weakness: capitals are taught in
+  five wordings and score 100% however you ask, while facts taught in
+  one wording scored 98% verbatim and 63% reworded. The model had
+  memorised sentences, not facts. Teaching each fact several ways, and
+  teaching look-alike facts against each other, took the overall score
+  from 84% to 93%.
 - **Release** (`.github/workflows/release.yml`) — publishes a versioned
   release from a green build run of the exact commit being released,
   waiting for a concurrent build when needed. Trigger it from the Actions
@@ -728,6 +754,7 @@ checkpoints-big/      training output (created by train_big.py)
 tools/                dictionary build scripts, chat_eval.py (release
                       quality gate), compare_models.py (anti-regression),
                       interview.py (prints what the model answers),
+                      accuracy.py (scores what it gets right),
                       gguf_to_checkpoint.py (GGUF -> trainable checkpoint),
                       doctor.py (which model is answering?),
                       bench_speed.py (throughput numbers)
