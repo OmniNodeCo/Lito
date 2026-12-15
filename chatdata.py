@@ -497,25 +497,37 @@ def _number_qa(rng):
     # Small range on purpose: a model that always gets 7 + 5 right is
     # worth more than one that fumbles every sum up to 20. Fewer facts
     # means each one is seen about twice as often in training.
+    # One sampled phrasing per pair taught the *shape* of an answer but
+    # not the answer: "2 + 3" came back as 5 while "What is 2 plus 3?"
+    # came back as 6 - the same fact, decided by the wrapper around it.
+    # Addition measured 85%, subtraction 73%. Each pair now gets three
+    # wordings (all of them for the small sums people actually test
+    # with), so the pair is seen often enough to be memorised rather
+    # than interpolated.
+    def forms_for(a, b, forms):
+        if a <= 5 and b <= 5:
+            return forms
+        picked = list(forms)
+        rng.shuffle(picked)
+        # Two wordings for the larger pairs. Three made sums half of
+        # the whole conversation core, which is capacity spent on
+        # arithmetic that the app answers with a calculator anyway.
+        return picked[:2]
+
     for a in range(0, 13):
         for b in range(0, 13):
-            if a <= 5 and b <= 5:
-                # "what is 2 plus 3" is the sum people actually test a
-                # model with, and one sampled phrasing per pair was not
-                # enough - it answered 6. Teach these in every form.
-                for form in add_forms:
-                    qa.append((form.format(a=a, b=b),
-                               f'{a} plus {b} is {a + b}.'))
-            else:
-                qa.append((rng.choice(add_forms).format(a=a, b=b),
+            for form in forms_for(a, b, add_forms):
+                qa.append((form.format(a=a, b=b),
                            f'{a} plus {b} is {a + b}.'))
             if a >= b:
-                qa.append((rng.choice(sub_forms).format(a=a, b=b),
-                           f'{a} minus {b} is {a - b}.'))
+                for form in forms_for(a, b, sub_forms):
+                    qa.append((form.format(a=a, b=b),
+                               f'{a} minus {b} is {a - b}.'))
     for a in range(0, 11):
         for b in range(0, 11):
-            qa.append((rng.choice(mul_forms).format(a=a, b=b),
-                       f'{a} times {b} is {a * b}.'))
+            for form in forms_for(a, b, mul_forms):
+                qa.append((form.format(a=a, b=b),
+                           f'{a} times {b} is {a * b}.'))
     for a in (2, 3, 4, 5, 6, 7, 8, 9, 10):
         qa.append((f'What is half of {a * 2}?', f'Half of {a * 2} is {a}.'))
         qa.append((f'What is double {a}?', f'Double {a} is {a * 2}.'))
@@ -541,7 +553,20 @@ def _knowledge_qa(rng):
         for form in cap_forms:
             qa.append((form.format(c=country),
                        f'The capital of {country} is {city}.'))
-    qa.extend(FACTS)
+    # Capitals are taught in five wordings and the model answers them
+    # 100% of the time. The 49 entries in FACTS were taught in exactly
+    # one wording each, and they measure 98% asked verbatim but 76%
+    # asked any other way - the model learned the sentence, not the
+    # fact. Same cure: wrap each question the way people really open
+    # one. The wrappers leave the question itself intact, so the model
+    # learns to find a question inside a sentence rather than to match
+    # a fixed string.
+    for question, answer in FACTS:
+        qa.append((question, answer))
+        bare = question[0].lower() + question[1:] if question else question
+        qa.append((f'Quick question: {question}', answer))
+        qa.append((f'I was wondering, {bare}', answer))
+        qa.append((f'Hey, {bare}', answer))
     word_forms = ['What does {w} mean?', 'what is the meaning of {w}',
                   'define {w}', 'what does the word {w} mean?']
     for word, meaning in WORDS:
@@ -643,6 +668,59 @@ CONTRASTS = [
 ]
 
 
+def _lookalike_fact_docs(rng, n=420):
+    """Facts that look alike, taught against each other in one dialogue.
+
+    "How many days are in a week?" and "How many hours are in a day?"
+    share every word that carries the grammar and differ only in two
+    nouns, and their answers share a template too. Taught apart, the
+    model learns the shape and fills the nouns in by feel: asked at
+    temperature 0.7 for the days in a week it answered "There are
+    twenty-four hours in a day." - a fluent, confident sentence that
+    answers a different question.
+
+    Greedy decoding hid this completely. The fix is the same mechanism
+    CONTRASTS already uses for good morning / good night: put both in
+    one conversation, where the only way to get the second answer
+    right is to read the nouns in the second question.
+    """
+    families = {}
+    for question, answer in FACTS:
+        key = ' '.join(question.lower().split()[:2])
+        families.setdefault(key, []).append((question, answer))
+    families = [group for group in families.values() if len(group) > 1]
+    if not families:
+        return []
+
+    docs = []
+    for _ in range(n):
+        group = rng.choice(families)
+        size = min(len(group), 3 if rng.random() < 0.35 else 2)
+        docs.append(_doc(rng.sample(group, size)))
+    return docs
+
+
+def _adjacent_sum_docs(rng, n=320):
+    """Neighbouring sums in one dialogue, for the same reason.
+
+    "7 plus 5" and "7 plus 6" differ by one token and the model used
+    to answer the first with 10. Asking both in one conversation makes
+    the second operand the thing that decides the answer.
+    """
+    docs = []
+    for _ in range(n):
+        a = rng.randint(0, 12)
+        b = rng.randint(0, 11)
+        turns = [(f'What is {a} plus {b}?', f'{a} plus {b} is {a + b}.'),
+                 (f'and {a} plus {b + 1}?', f'{a} plus {b + 1} is {a + b + 1}.')]
+        if rng.random() < 0.4:
+            c = rng.randint(0, 12)
+            turns.append((f'what about {c} plus {b}?',
+                          f'{c} plus {b} is {c + b}.'))
+        docs.append(_doc(turns))
+    return docs
+
+
 def _contrast_docs(rng, index, n=400):
     """Two-turn dialogues pairing look-alike prompts with their own
     (different) answers."""
@@ -709,6 +787,8 @@ def build_chat_core(rng=None, repeat=3):
 
     # 4. look-alike prompts, taught against each other
     docs.extend(_contrast_docs(rng, index))
+    docs.extend(_lookalike_fact_docs(rng))
+    docs.extend(_adjacent_sum_docs(rng))
 
     # 5. a small template-free share, so the file still behaves when a
     #    loader ignores tokenizer.chat_template (see _plain_doc)

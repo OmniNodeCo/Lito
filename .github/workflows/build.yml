@@ -197,6 +197,13 @@ jobs:
       - name: Interview the model (see what it actually answers)
         run: python tools/interview.py --raw --markdown
 
+      # The transcript shows how it answers; this shows how often it is
+      # right, across every capital, fact and sum it was taught - and
+      # the same facts reworded, which is where a model that memorised
+      # sentences instead of facts gives itself away.
+      - name: Score what the model gets right
+        run: python tools/accuracy.py --markdown
+
       - name: Test chat inference through the brain
         run: |
           python -c "

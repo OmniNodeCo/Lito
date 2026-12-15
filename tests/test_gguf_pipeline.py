@@ -1315,6 +1315,110 @@ def interview_reports_but_never_gates():
 
 
 # ----------------------------------------------------------------------
+# The anti-regression guard must measure what the gate measures
+# ----------------------------------------------------------------------
+
+@test
+def compare_models_decodes_the_way_the_gate_decodes():
+    """The guard must grade at the release gate's temperature.
+
+    It used to grade greedily while the gate samples at 0.7. A model
+    that tied the champion at 95% greedy scored 90% against the
+    champion's 95% on the gate, and the guard waved it through -
+    greedy decoding always takes the top token, so it cannot see a
+    distribution that has gone flat.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    sys.path.insert(0, root)
+
+    with open(os.path.join(root, 'tools', 'chat_eval.py'),
+              encoding='utf-8') as fh:
+        gate_src = fh.read()
+    want_temp = float(re.search(
+        r"'--temperature',\s*type=float,\s*default=([\d.]+)",
+        gate_src).group(1))
+    want_seed = int(re.search(
+        r"'--seed',\s*type=int,\s*default=(\d+)", gate_src).group(1))
+
+    from tools import compare_models
+
+    assert compare_models.GATE_TEMPERATURE == want_temp, (
+        f'guard grades at {compare_models.GATE_TEMPERATURE}, gate runs at '
+        f'{want_temp}')
+    assert compare_models.GATE_SEED == want_seed, (
+        f'guard seeds {compare_models.GATE_SEED}, gate seeds {want_seed}')
+
+
+@test
+def compare_models_reports_both_decodings():
+    """Greedy is still reported - it says what the model knows."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, 'tools', 'compare_models.py'),
+              encoding='utf-8') as fh:
+        src = fh.read()
+    assert 'greedy' in src, 'the greedy reading was dropped entirely'
+
+
+# ----------------------------------------------------------------------
+# The accuracy report
+# ----------------------------------------------------------------------
+
+@test
+def accuracy_rewordings_are_not_in_the_training_data():
+    """Held-out wrappers, or the score measures recall of the corpus.
+
+    chatdata.py teaches each fact wrapped in "Quick question:", "I was
+    wondering," and "Hey,". If the report reused those it would be
+    grading the model on sentences it was trained on, and a rise in
+    the number would mean nothing.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    sys.path.insert(0, root)
+
+    import random as _random
+    import chatdata
+    from tools.accuracy import HELD_OUT_WRAPPERS
+
+    trained = {prompt.strip().lower() for prompt, _answer
+               in chatdata._knowledge_qa(_random.Random(0))}
+
+    for wrapper in HELD_OUT_WRAPPERS:
+        for question, _answer in chatdata.FACTS:
+            probe = wrapper(question).strip().lower()
+            assert probe not in trained, (
+                f'{probe!r} is in the training data; the reworded score '
+                'would measure memorisation')
+
+
+@test
+def lookalike_facts_are_taught_against_each_other():
+    """Facts sharing a template must appear together in one dialogue.
+
+    "How many days are in a week?" and "How many hours are in a day?"
+    differ in two nouns. Taught apart, the model answered the first
+    with "There are twenty-four hours in a day" whenever it sampled.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    sys.path.insert(0, root)
+
+    import random as _random
+    from chatdata import _lookalike_fact_docs
+
+    docs = _lookalike_fact_docs(_random.Random(0), n=200)
+    assert docs, 'no look-alike fact documents are generated'
+
+    # every document must hold at least two different questions
+    for doc in docs[:50]:
+        asked = doc.count('<|im_start|>user')
+        assert asked >= 2, f'only {asked} question(s) in a contrast doc'
+
+    # and the pairing must actually hit the "how many" family
+    joined = '\n'.join(docs).lower()
+    assert 'days are in a week' in joined and 'hours are in a day' in joined, \
+        'the how-many family is never contrasted'
+
+
+# ----------------------------------------------------------------------
 
 def main():
     passed, failed = 0, 0

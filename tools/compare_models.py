@@ -29,10 +29,27 @@ sys.path.insert(0, ROOT)
 from tools.chat_eval import run as grade  # noqa: E402
 
 
-def score(path, through_brain=False):
+# The settings the release gate itself uses. This comparison exists to
+# predict that gate, so it has to decode the same way the gate decodes.
+#
+# It did not, and that hid a real regression: graded greedily a new
+# model tied the champion at 95%, while the gate - which samples at
+# temperature 0.7 - scored it 90% against the champion's 95%. Greedy
+# decoding always takes the top token, so it cannot see a distribution
+# that has gone flat; the model answered "how many days are in a week"
+# with "There are twenty-four hours in a day" only when sampling.
+# Both runs are deterministic (the gate pins its seed), so measuring
+# the way the gate measures costs nothing.
+GATE_TEMPERATURE = 0.7
+GATE_SEED = 1234
+GATE_MAX_TOKENS = 80
+
+
+def score(path, through_brain=False, temperature=GATE_TEMPERATURE):
     """Return a 0..1 score, or None when the file cannot be graded."""
     try:
-        value, _rows = grade(path, temperature=0.0, max_tokens=80,
+        value, _rows = grade(path, temperature=temperature, seed=GATE_SEED,
+                             max_tokens=GATE_MAX_TOKENS,
                              verbose=False, through_brain=through_brain)
         return value
     except Exception as exc:
@@ -75,11 +92,17 @@ def main(argv=None):
     worst_delta = 0.0
     failed = False
 
-    modes = [('model', False)] + ([('app', True)] if args.app else [])
-    for name, through in modes:
+    # 'model (greedy)' is reported because it says what the model knows
+    # at its best, which is useful when reading a failure - but the
+    # gate's sampled score is the one that decides.
+    modes = [('model', False, GATE_TEMPERATURE),
+             ('model (greedy)', False, 0.0)]
+    if args.app:
+        modes.append(('app', True, GATE_TEMPERATURE))
+    for name, through, temperature in modes:
         print(f'--- grading as {name} ---')
-        champ = score(args.champion, through)
-        chall = score(args.challenger, through)
+        champ = score(args.champion, through, temperature)
+        chall = score(args.challenger, through, temperature)
         print()
         if champ is None or chall is None:
             print(f'{name}: could not grade both models')
@@ -90,9 +113,9 @@ def main(argv=None):
         rows.append((name, champ, chall, delta))
 
     print('=' * 58)
-    print(f'{"":10s}  {"champion":>10s}  {"challenger":>11s}  {"delta":>8s}')
+    print(f'{"":16s}  {"champion":>10s}  {"challenger":>11s}  {"delta":>8s}')
     for name, champ, chall, delta in rows:
-        print(f'{name:10s}  {champ:>9.0%}  {chall:>10.0%}  {delta:>+8.1%}')
+        print(f'{name:16s}  {champ:>9.0%}  {chall:>10.0%}  {delta:>+8.1%}')
     print('=' * 58)
 
     if failed:
